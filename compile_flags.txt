@@ -1,0 +1,4 @@
+-Isrc
+-I/ucrt64/include
+-D_GNU_SOURCE
+-DCURL_STATICLIB

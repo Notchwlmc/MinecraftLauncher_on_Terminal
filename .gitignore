@@ -1,0 +1,5 @@
+*.o
+*.exe
+*.log
+.mclot.conf
+third_party/
