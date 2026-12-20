@@ -20,7 +20,7 @@ Minecraft Launcher on Terminal
 
 不使用 Mojang / Minecraft 官方标志暗示官方出品。
 
-##目录结构（实例）
+## 目录结构（示例）
 
 ```bash
 .minecraft/
@@ -38,6 +38,35 @@ Minecraft Launcher on Terminal
     └── mclot-jvm.log
 ```
 
+## command
+```bash
+:launch 1.20.1
+:install 1.20.1
+:cat recent
+:cat release
+:cat snapshot
+:cat april
+:cat legacy
+:cat all
+:username Steve
+:uuid auto
+:uuid xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
+:set max_memory=4096
+:set min_memory=1024
+:set java=C:/Program Files/Zulu/zulu-17/bin/java.exe
+:set game_dir=D:/MC/.minecraft
+:login
+:reload
+:clear
+:menu
+:account
+:launchopts
+:language zh
+:language en
+:w
+:q
+```
+
 ## 依赖
 
 ```bash
@@ -47,4 +76,4 @@ pacman -S --needed \
   mingw-w64-ucrt-x86_64-cjson \
   mingw-w64-ucrt-x86_64-pkgconf \
   make
-
+```
