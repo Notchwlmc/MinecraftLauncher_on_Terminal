@@ -20,6 +20,24 @@ Minecraft Launcher on Terminal
 
 不使用 Mojang / Minecraft 官方标志暗示官方出品。
 
+##目录结构（实例）
+
+```bash
+.minecraft/
+├── versions/
+│   └── 1.20.1/
+│       └── 1.20.1.jar
+├── libraries/
+├── assets/
+│   ├── indexes/
+│   └── objects/
+├── natives/
+│   └── 1.20.1/
+└── logs/
+    ├── latest.log
+    └── mclot-jvm.log
+```
+
 ## 依赖
 
 ```bash
@@ -29,3 +47,4 @@ pacman -S --needed \
   mingw-w64-ucrt-x86_64-cjson \
   mingw-w64-ucrt-x86_64-pkgconf \
   make
+
