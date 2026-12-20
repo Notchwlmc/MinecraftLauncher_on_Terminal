@@ -101,7 +101,6 @@ int version_detail_parse(const char *json, VersionDetail *out) {
         if (maj && cJSON_IsNumber(maj)) out->javaMajor = maj->valueint;
     }
 
-    /* assetIndex：兼容字符串和数字 id，兼容缺失 */
     cJSON *ai = cJSON_GetObjectItem(root, "assetIndex");
     if (ai) {
         cJSON *id = cJSON_GetObjectItem(ai, "id");

@@ -60,6 +60,7 @@ void uuid_dashed(const char *raw32, char out[40]) {
 }
 
 void config_sync_uuid(void) {
+    if (g_config.online) return;
     if (g_config.use_custom_uuid) {
         char norm[33];
         if (uuid_normalize(g_config.uuid, norm)) {
@@ -114,7 +115,7 @@ void config_load(void) {
         return;
     }
 
-    char line[2048];
+    char line[8192];
     while (fgets(line, sizeof(line), fp)) {
         char *s = trim(line);
         if (!*s || *s == '#') continue;
@@ -166,6 +167,10 @@ void config_load(void) {
             g_config.login_method = atoi(v);
         } else if (!strcmp(k, "ip_protocol")) {
             g_config.ip_protocol = atoi(v);
+        } else if (!strcmp(k, "online")) {
+            g_config.online = (atoi(v) != 0);
+        } else if (!strcmp(k, "access_token")) {
+            snprintf(g_config.access_token, sizeof(g_config.access_token), "%s", v);
         } else if (!strcmp(k, "recent")) {
             g_config.recent_count = 0;
             char *p = v;
@@ -217,6 +222,8 @@ int config_save(void) {
     fprintf(fp, "window_height=%d\n", g_config.window_height);
     fprintf(fp, "login_method=%d\n", g_config.login_method);
     fprintf(fp, "ip_protocol=%d\n", g_config.ip_protocol);
+    fprintf(fp, "online=%d\n", g_config.online ? 1 : 0);
+    fprintf(fp, "access_token=%s\n", g_config.access_token);
 
     fprintf(fp, "recent=");
     for (int i = 0; i < g_config.recent_count; i++) {

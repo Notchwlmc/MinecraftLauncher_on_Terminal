@@ -52,12 +52,29 @@ static void init_default_config(void) {
     g_config.window_height = 720;
     g_config.login_method = 0;
     g_config.ip_protocol = 0;
+
+    g_config.online = false;
+    g_config.access_token[0] = '\0';
 }
 
 static int run_main(int argc, char **argv) {
     init_default_config();
     config_load();
     config_sync_uuid();
+
+    if (argc >= 2 && strcmp(argv[1], "--login") == 0) {
+        char name[64] = {0};
+        char uuid[64] = {0};
+        char token[4096] = {0};
+        if (auth_login_xbox(name, sizeof(name), uuid, sizeof(uuid),
+                            token, sizeof(token)) == 0) {
+            printf("%s: %s\n", t("登录成功", "Login OK"), name);
+            printf("UUID: %s\n", uuid);
+            return 0;
+        }
+        fprintf(stderr, "%s\n", t("登录失败", "Login failed"));
+        return 1;
+    }
 
     if (argc < 2 || strcmp(argv[1], "--tui") == 0) {
         return tui_run();
@@ -67,6 +84,7 @@ static int run_main(int argc, char **argv) {
     if (argc >= 3) {
         strncpy(g_config.username, argv[2], 63);
         g_config.username[63] = '\0';
+        g_config.online = false;
         config_sync_uuid();
     }
     if (argc >= 4) {

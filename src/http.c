@@ -214,3 +214,87 @@ int http_download_file(const char *url, const char *dest_path) {
     }
     return -1;
 }
+
+typedef struct {
+    char  *data;
+    size_t len;
+} AuthMemBuf;
+
+static size_t auth_write_cb(void *ptr, size_t size, size_t nmemb, void *userdata) {
+    AuthMemBuf *buf = (AuthMemBuf *)userdata;
+    size_t total = size * nmemb;
+    char *nd = realloc(buf->data, buf->len + total + 1);
+    if (!nd) return 0;
+    buf->data = nd;
+    memcpy(buf->data + buf->len, ptr, total);
+    buf->len += total;
+    buf->data[buf->len] = '\0';
+    return total;
+}
+
+char *http_post(const char *url, const char *body,
+                const char *content_type, int *out_status) {
+    CURL *curl = curl_easy_init();
+    if (!curl) return NULL;
+
+    AuthMemBuf buf = {0};
+    struct curl_slist *headers = NULL;
+    if (content_type) {
+        char ct[256];
+        snprintf(ct, sizeof(ct), "Content-Type: %s", content_type);
+        headers = curl_slist_append(headers, ct);
+    }
+
+    curl_apply_common(curl);
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_POST, 1L);
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body);
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, auth_write_cb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &buf);
+
+    CURLcode res = curl_easy_perform(curl);
+    long code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+
+    if (out_status) *out_status = (int)code;
+    if (res != CURLE_OK) {
+        free(buf.data);
+        return NULL;
+    }
+    return buf.data;
+}
+
+char *http_get_with_auth(const char *url, const char *bearer, int *out_status) {
+    CURL *curl = curl_easy_init();
+    if (!curl) return NULL;
+
+    AuthMemBuf buf = {0};
+    struct curl_slist *headers = NULL;
+    char auth[8192];
+    snprintf(auth, sizeof(auth), "Authorization: Bearer %s", bearer);
+    headers = curl_slist_append(headers, auth);
+
+    curl_apply_common(curl);
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, auth_write_cb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &buf);
+
+    CURLcode res = curl_easy_perform(curl);
+    long code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+
+    if (out_status) *out_status = (int)code;
+    if (res != CURLE_OK) {
+        free(buf.data);
+        return NULL;
+    }
+    return buf.data;
+}

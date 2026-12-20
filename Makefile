@@ -26,6 +26,7 @@ SRCS = src/main.c \
        src/platform_win32.c \
        src/detect.c \
        src/config.c \
+       src/auth.c \
        src/tui.c
 
 OBJS = $(SRCS:.c=.o)

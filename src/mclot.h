@@ -13,7 +13,7 @@
 #endif
 
 #define MCLOT_DIR_NAME ".mclot"
-#define MCLOT_VERSION  "0.4.0"
+#define MCLOT_VERSION  "0.5.1"
 #define MANIFEST_URL "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"
 
 typedef struct {
@@ -66,43 +66,41 @@ typedef struct {
     int  window_height;
     int  login_method;
     int  ip_protocol;
+
+    bool online;
+    char access_token[4096];
 } Config;
 
 extern Config g_config;
 
 const char *t(const char *zh, const char *en);
 
-/* http.c */
 char *http_get_to_memory(const char *url, size_t *out_len);
 int   http_download_file(const char *url, const char *dest_path);
+char *http_post(const char *url, const char *body,
+                const char *content_type, int *out_status);
+char *http_get_with_auth(const char *url, const char *bearer, int *out_status);
 
-/* manifest.c */
 int   manifest_fetch(VersionEntry **out, int *count);
 char *manifest_get_url(const VersionEntry *entries, int count, const char *id);
 
-/* version_detail.c */
 int  version_detail_parse(const char *json, VersionDetail *out);
 void version_detail_free(VersionDetail *d);
 
-/* download.c */
 int  download_version(VersionDetail *d, const char *version_id);
 void download_log_worker(const char *fmt, ...);
 void download_log_poll(void);
 void download_progress_get(int *active, int *total, int *done,
                            char *current, size_t cur_sz);
 
-/* launch.c */
 int  launch_game(const char *version_id, const VersionDetail *d);
 
-/* md5.c */
 void md5_buffer(const unsigned char *data, size_t len, unsigned char digest[16]);
 void md5_string(const char *input, unsigned char digest[16]);
 void offline_uuid(const char *username, char uuid_out[33]);
 
-/* sha1.c */
 int  sha1_file(const char *path, char out_hex[41]);
 
-/* config.c */
 void config_load(void);
 int  config_save(void);
 void config_sync_uuid(void);
@@ -110,12 +108,14 @@ void config_add_recent(const char *version_id);
 int  uuid_normalize(const char *in, char out[33]);
 void uuid_dashed(const char *raw32, char out[40]);
 
-/* detect.c */
 int  detect_java(char *out, size_t out_size);
 int  detect_java_for_version(int required_major, char *out, size_t out_size);
 int  detect_official_game_dir(char *out, size_t out_size);
 
-/* tui.c */
+int  auth_login_xbox(char *name_out, size_t name_sz,
+                     char *uuid_out, size_t uuid_sz,
+                     char *token_out, size_t token_sz);
+
 int  tui_run(void);
 void mclot_log(const char *fmt, ...);
 int  tui_is_active(void);

@@ -107,14 +107,13 @@ int launch_game(const char *version_id, const VersionDetail *d) {
         min_mem = g_config.max_memory_mb > 512 ? 512 : g_config.max_memory_mb;
     snprintf(xms, sizeof(xms), "-Xms%dM", min_mem);
 
-    char brand_arg[160];
     const char *brand = g_config.custom_text[0] ? g_config.custom_text : "MCLOT";
+    char brand_arg[160];
     snprintf(brand_arg, sizeof(brand_arg), "-Dminecraft.launcher.brand=%s", brand);
 
     char brand_ver[128];
     snprintf(brand_ver, sizeof(brand_ver), "-Dminecraft.launcher.version=%s", MCLOT_VERSION);
 
-    /* 按版本自动匹配 Java */
     char java_buf[512];
     snprintf(java_buf, sizeof(java_buf), "%s", g_config.java_path);
     if (d->javaMajor > 0) {
@@ -206,9 +205,8 @@ int launch_game(const char *version_id, const VersionDetail *d) {
             title = "";
             set_title = 1;
         }
-        int set_size = (g_config.window_size_mode >= 1 && g_config.window_size_mode <= 3);
-        win32_apply_window_opts(pid, title, set_title, want_w, want_h,
-                                want_fullscreen, set_size);
+
+        win32_apply_window_opts(pid, title, set_title, 0, 0, 0, 0);
 
         if (g_config.launcher_visibility == 0) {
             mclot_log("[OK ] %s", t("游戏已启动，正在实时追踪 logs/latest.log ...",
