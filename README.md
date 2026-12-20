@@ -43,7 +43,7 @@ Minecraft Launcher on Terminal
 :login
 
 ```
-
+或
 ```bash
 ./mclot --login
 
