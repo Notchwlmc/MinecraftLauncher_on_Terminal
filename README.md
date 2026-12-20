@@ -10,6 +10,16 @@ Minecraft Launcher on Terminal
 - 中文 / English 双语界面
 - 配置持久化到 `~/.mclot.conf`
 
+本启动器不分发 Minecraft 游戏本体或原版资源文件。
+
+资源与游戏本体均从 Mojang 官方或镜像站按用户请求下载。
+
+请使用自己拥有的 Microsoft / Minecraft 账号登录正版。
+
+公开分发前请遵守 Mojang EULA 与所在地区相关法规。
+
+不使用 Mojang / Minecraft 官方标志暗示官方出品。
+
 ## 依赖
 
 ```bash
