@@ -38,6 +38,17 @@ Minecraft Launcher on Terminal
     └── mclot-jvm.log
 ```
 
+## login
+```bash
+:login
+
+```
+
+```bash
+./mclot --login
+
+```
+
 ## command
 ```bash
 :launch 1.20.1
