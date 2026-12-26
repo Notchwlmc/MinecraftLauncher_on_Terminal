@@ -1,8 +1,12 @@
-#include "mclot.h"
+#include "voxelterm.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 const char *t(const char *zh, const char *en) {
     return (g_config.lang == 1) ? en : zh;
@@ -24,7 +28,7 @@ static const char *home_dir(void) {
 }
 
 static void config_path(char *out, size_t sz) {
-    snprintf(out, sz, "%s/.mclot.conf", home_dir());
+    snprintf(out, sz, "%s/.voxelterm.conf", home_dir());
     normalize_slashes(out);
 }
 
@@ -60,7 +64,6 @@ void uuid_dashed(const char *raw32, char out[40]) {
 }
 
 void config_sync_uuid(void) {
-    if (g_config.online) return;
     if (g_config.use_custom_uuid) {
         char norm[33];
         if (uuid_normalize(g_config.uuid, norm)) {
@@ -167,10 +170,14 @@ void config_load(void) {
             g_config.login_method = atoi(v);
         } else if (!strcmp(k, "ip_protocol")) {
             g_config.ip_protocol = atoi(v);
-        } else if (!strcmp(k, "online")) {
-            g_config.online = (atoi(v) != 0);
-        } else if (!strcmp(k, "access_token")) {
-            snprintf(g_config.access_token, sizeof(g_config.access_token), "%s", v);
+        } else if (!strcmp(k, "owner_verified")) {
+            g_config.owner_verified = atoi(v) != 0;
+        } else if (!strcmp(k, "mc_access_token")) {
+            snprintf(g_config.mc_access_token, sizeof(g_config.mc_access_token), "%s", v);
+        } else if (!strcmp(k, "mc_uuid")) {
+            snprintf(g_config.mc_uuid, sizeof(g_config.mc_uuid), "%s", v);
+        } else if (!strcmp(k, "mc_username")) {
+            snprintf(g_config.mc_username, sizeof(g_config.mc_username), "%s", v);
         } else if (!strcmp(k, "recent")) {
             g_config.recent_count = 0;
             char *p = v;
@@ -191,7 +198,7 @@ void config_load(void) {
     if (!g_config.username[0])
         strcpy(g_config.username, "Steve");
     if (!g_config.custom_text[0])
-        strcpy(g_config.custom_text, "MCLOT");
+        strcpy(g_config.custom_text, "VoxelTerm");
     config_sync_uuid();
 }
 
@@ -222,8 +229,11 @@ int config_save(void) {
     fprintf(fp, "window_height=%d\n", g_config.window_height);
     fprintf(fp, "login_method=%d\n", g_config.login_method);
     fprintf(fp, "ip_protocol=%d\n", g_config.ip_protocol);
-    fprintf(fp, "online=%d\n", g_config.online ? 1 : 0);
-    fprintf(fp, "access_token=%s\n", g_config.access_token);
+
+    fprintf(fp, "owner_verified=%d\n", g_config.owner_verified ? 1 : 0);
+    fprintf(fp, "mc_access_token=%s\n", g_config.mc_access_token);
+    fprintf(fp, "mc_uuid=%s\n", g_config.mc_uuid);
+    fprintf(fp, "mc_username=%s\n", g_config.mc_username);
 
     fprintf(fp, "recent=");
     for (int i = 0; i < g_config.recent_count; i++) {
@@ -233,5 +243,10 @@ int config_save(void) {
     fprintf(fp, "\n");
 
     fclose(fp);
+
+#ifndef _WIN32
+    chmod(path, 0600);
+#endif
+
     return 0;
 }

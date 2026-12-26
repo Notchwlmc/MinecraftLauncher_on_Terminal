@@ -1,4 +1,4 @@
-#include "mclot.h"
+#include "voxelterm.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,6 +10,8 @@
   #define PATH_EXISTS(p) (_access((p), 0) == 0)
 #else
   #include <unistd.h>
+  #include <dirent.h>
+  #include <sys/stat.h>
   #define PATH_EXISTS(p) (access((p), 0) == 0)
 #endif
 
@@ -122,11 +124,17 @@ static void add_cand(const char *exe) {
 }
 
 static void add_java_home(const char *home) {
+#ifdef _WIN32
     char exe[1024];
     snprintf(exe, sizeof(exe), "%s/bin/java.exe", home);
     if (file_ok(exe)) { add_cand(exe); return; }
     snprintf(exe, sizeof(exe), "%s/bin/javaw.exe", home);
     if (file_ok(exe)) add_cand(exe);
+#else
+    char exe[1024];
+    snprintf(exe, sizeof(exe), "%s/bin/java", home);
+    if (file_ok(exe)) add_cand(exe);
+#endif
 }
 
 #ifdef _WIN32
@@ -168,6 +176,19 @@ static void scan_registry_key(const char *keypath) {
         }
     }
     RegCloseKey(hKey);
+}
+#else
+static void scan_base_dir(const char *base) {
+    DIR *d = opendir(base);
+    if (!d) return;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, "..")) continue;
+        char home[1024];
+        snprintf(home, sizeof(home), "%s/%s", base, ent->d_name);
+        add_java_home(home);
+    }
+    closedir(d);
 }
 #endif
 
@@ -222,7 +243,31 @@ static void collect_candidates(void) {
 #else
     const char *jh = getenv("JAVA_HOME");
     if (jh) add_java_home(jh);
+
+    scan_base_dir("/usr/lib/jvm");
+    scan_base_dir("/usr/lib64/jvm");
+    scan_base_dir("/opt/java");
+    scan_base_dir("/opt");
+
     add_cand("/usr/bin/java");
+    add_cand("/usr/local/bin/java");
+    add_cand("/bin/java");
+
+    const char *path = getenv("PATH");
+    if (path) {
+        char buf[8192];
+        snprintf(buf, sizeof(buf), "%s", path);
+        char *p = buf;
+        while (p && *p) {
+            char *colon = strchr(p, ':');
+            if (colon) *colon = '\0';
+            char exe[1024];
+            snprintf(exe, sizeof(exe), "%s/java", p);
+            if (file_ok(exe)) add_cand(exe);
+            if (!colon) break;
+            p = colon + 1;
+        }
+    }
 #endif
 }
 
@@ -261,6 +306,7 @@ int detect_java(char *out, size_t out_size) {
 }
 
 int detect_official_game_dir(char *out, size_t out_size) {
+#ifdef _WIN32
     const char *appdata = getenv("APPDATA");
     if (!file_ok(appdata)) return 0;
     char dir[1024];
@@ -269,4 +315,13 @@ int detect_official_game_dir(char *out, size_t out_size) {
     if (!PATH_EXISTS(dir)) return 0;
     snprintf(out, out_size, "%s", dir);
     return 1;
+#else
+    const char *home = getenv("HOME");
+    if (!file_ok(home)) return 0;
+    char dir[1024];
+    snprintf(dir, sizeof(dir), "%s/.minecraft", home);
+    if (!PATH_EXISTS(dir)) return 0;
+    snprintf(out, out_size, "%s", dir);
+    return 1;
+#endif
 }

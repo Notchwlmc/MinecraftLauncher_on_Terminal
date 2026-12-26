@@ -1,7 +1,10 @@
-#include "mclot.h"
+#include "voxelterm.h"
+#include "auth.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <signal.h>
+#include <locale.h>
 #include <curl/curl.h>
 
 Config g_config;
@@ -20,7 +23,7 @@ static void init_default_config(void) {
         strncpy(g_config.game_dir, official_dir, sizeof(g_config.game_dir) - 1);
         g_config.game_dir[sizeof(g_config.game_dir) - 1] = '\0';
     } else {
-        snprintf(g_config.game_dir, sizeof(g_config.game_dir), "%s/%s", home, MCLOT_DIR_NAME);
+        snprintf(g_config.game_dir, sizeof(g_config.game_dir), "%s/%s", home, VOXELTERM_DIR_NAME);
     }
     for (char *p = g_config.game_dir; *p; p++)
         if (*p == '\\') *p = '/';
@@ -44,17 +47,19 @@ static void init_default_config(void) {
     g_config.instance_isolation = 0;
     g_config.window_title_mode = 0;
     g_config.window_title_custom[0] = '\0';
-    strcpy(g_config.custom_text, "MCLOT");
+    strcpy(g_config.custom_text, "VoxelTerm");
     g_config.launcher_visibility = 0;
     g_config.process_priority = 2;
     g_config.window_size_mode = 0;
     g_config.window_width = 1280;
     g_config.window_height = 720;
-    g_config.login_method = 0;
+    g_config.login_method = 1;
     g_config.ip_protocol = 0;
 
-    g_config.online = false;
-    g_config.access_token[0] = '\0';
+    g_config.owner_verified = false;
+    g_config.mc_access_token[0] = '\0';
+    g_config.mc_uuid[0] = '\0';
+    g_config.mc_username[0] = '\0';
 }
 
 static int run_main(int argc, char **argv) {
@@ -62,41 +67,56 @@ static int run_main(int argc, char **argv) {
     config_load();
     config_sync_uuid();
 
+    if (argc >= 2 && strcmp(argv[1], "--version") == 0) {
+        printf("VoxelTerm %s (unofficial third-party launcher)\n", VOXELTERM_VERSION);
+        printf("%s\n",
+               t("声明: VoxelTerm 为独立第三方项目，与 Mojang Studios、Microsoft 及 Minecraft 官方无任何关联或认可关系。",
+                 "Disclaimer: VoxelTerm is an independent third-party project, not affiliated with, endorsed by, or approved by Mojang Studios or Microsoft."));
+        return 0;
+    }
+
     if (argc >= 2 && strcmp(argv[1], "--login") == 0) {
-        char name[64] = {0};
-        char uuid[64] = {0};
-        char token[4096] = {0};
-        if (auth_login_xbox(name, sizeof(name), uuid, sizeof(uuid),
-                            token, sizeof(token)) == 0) {
-            printf("%s: %s\n", t("登录成功", "Login OK"), name);
-            printf("UUID: %s\n", uuid);
-            return 0;
+        printf("%s\n",
+               t("VoxelTerm 为独立第三方项目，与 Mojang Studios、Microsoft 及 Minecraft 官方无关联。",
+                 "VoxelTerm is an independent third-party project, not affiliated with Mojang Studios or Microsoft."));
+        AuthResult ar;
+        if (auth_device_code_login(&ar) != 0) {
+            fprintf(stderr, "%s\n", t("正版登录失败", "login failed"));
+            return 1;
         }
-        fprintf(stderr, "%s\n", t("登录失败", "Login failed"));
-        return 1;
+        g_config.owner_verified = true;
+        g_config.login_method = 1;
+        snprintf(g_config.mc_access_token, sizeof(g_config.mc_access_token), "%s", ar.access_token);
+        snprintf(g_config.mc_uuid, sizeof(g_config.mc_uuid), "%s", ar.uuid);
+        snprintf(g_config.mc_username, sizeof(g_config.mc_username), "%s", ar.username);
+        snprintf(g_config.username, sizeof(g_config.username), "%s", ar.username);
+        config_save();
+        printf("%s: %s\n", t("登录成功", "Login success"), ar.username);
+        printf("UUID: %s\n", ar.uuid);
+        return 0;
     }
 
     if (argc < 2 || strcmp(argv[1], "--tui") == 0) {
         return tui_run();
     }
 
+    if (!g_config.owner_verified) {
+        fprintf(stderr, "%s\n",
+                t("必须先完成正版登录验证：./voxelterm --login 或在 TUI 中执行 :login",
+                  "Microsoft ownership verification required. Run ./voxelterm --login or :login in TUI first."));
+        return 1;
+    }
+
     const char *target_version = argv[1];
     if (argc >= 3) {
         strncpy(g_config.username, argv[2], 63);
         g_config.username[63] = '\0';
-        g_config.online = false;
         config_sync_uuid();
     }
     if (argc >= 4) {
         strncpy(g_config.java_path, argv[3], 511);
         g_config.java_path[511] = '\0';
     }
-
-    printf("game_dir   = %s\n", g_config.game_dir);
-    printf("java_path  = %s\n", g_config.java_path);
-    printf("username   = %s\n", g_config.username);
-    printf("uuid       = %s\n", g_config.uuid);
-    printf("memory     = %d..%d MB\n", g_config.min_memory_mb, g_config.max_memory_mb);
 
     VersionEntry *entries = NULL;
     int count = 0;
@@ -140,6 +160,10 @@ static int run_main(int argc, char **argv) {
 }
 
 int main(int argc, char **argv) {
+    setlocale(LC_ALL, "");
+#ifdef SIGPIPE
+    signal(SIGPIPE, SIG_IGN);
+#endif
     curl_global_init(CURL_GLOBAL_DEFAULT);
     int rc = run_main(argc, argv);
     curl_global_cleanup();

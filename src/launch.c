@@ -1,4 +1,4 @@
-#include "mclot.h"
+#include "voxelterm.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,10 +13,8 @@
                                       int width, int height,
                                       int fullscreen, int set_size);
 #else
-  #include <spawn.h>
-  #include <sys/wait.h>
   #include <unistd.h>
-  extern char **environ;
+  #include <sys/stat.h>
 #endif
 
 static char *build_classpath(const VersionDetail *d, const char *version_id) {
@@ -66,20 +64,38 @@ static char *build_classpath(const VersionDetail *d, const char *version_id) {
 }
 
 int launch_game(const char *version_id, const VersionDetail *d) {
+    if (!g_config.owner_verified) {
+        vt_log("[ERR] %s",
+               t("必须先完成正版登录验证才能启动游戏",
+                 "Microsoft ownership verification is required before launching"));
+        return -1;
+    }
+
     char *classpath = build_classpath(d, version_id);
     if (!classpath) {
-        mclot_log("[ERR] %s", t("无法构建 classpath", "cannot build classpath"));
+        vt_log("[ERR] %s", t("无法构建 classpath", "cannot build classpath"));
         return -1;
     }
 
     config_add_recent(version_id);
 
-    char uuid_arg[33];
-    if (g_config.use_custom_uuid) {
-        if (!uuid_normalize(g_config.uuid, uuid_arg))
-            offline_uuid(g_config.username, uuid_arg);
+    char uuid_arg[64];
+    const char *access_arg = "0";
+    const char *user_type_arg = "legacy";
+
+    if (g_config.login_method != 0 &&
+        g_config.mc_access_token[0] &&
+        g_config.mc_uuid[0]) {
+        snprintf(uuid_arg, sizeof(uuid_arg), "%s", g_config.mc_uuid);
+        access_arg = g_config.mc_access_token;
+        user_type_arg = "msa";
     } else {
-        offline_uuid(g_config.username, uuid_arg);
+        if (g_config.use_custom_uuid) {
+            if (!uuid_normalize(g_config.uuid, uuid_arg))
+                offline_uuid(g_config.username, uuid_arg);
+        } else {
+            offline_uuid(g_config.username, uuid_arg);
+        }
     }
 
     char natives_dir[2048];
@@ -107,12 +123,12 @@ int launch_game(const char *version_id, const VersionDetail *d) {
         min_mem = g_config.max_memory_mb > 512 ? 512 : g_config.max_memory_mb;
     snprintf(xms, sizeof(xms), "-Xms%dM", min_mem);
 
-    const char *brand = g_config.custom_text[0] ? g_config.custom_text : "MCLOT";
+    const char *brand = g_config.custom_text[0] ? g_config.custom_text : "VoxelTerm";
     char brand_arg[160];
     snprintf(brand_arg, sizeof(brand_arg), "-Dminecraft.launcher.brand=%s", brand);
 
     char brand_ver[128];
-    snprintf(brand_ver, sizeof(brand_ver), "-Dminecraft.launcher.version=%s", MCLOT_VERSION);
+    snprintf(brand_ver, sizeof(brand_ver), "-Dminecraft.launcher.version=%s", VOXELTERM_VERSION);
 
     char java_buf[512];
     snprintf(java_buf, sizeof(java_buf), "%s", g_config.java_path);
@@ -120,9 +136,9 @@ int launch_game(const char *version_id, const VersionDetail *d) {
         char matched[512];
         if (detect_java_for_version(d->javaMajor, matched, sizeof(matched))) {
             snprintf(java_buf, sizeof(java_buf), "%s", matched);
-            mclot_log("[info] Java %d -> %s", d->javaMajor, java_buf);
+            vt_log("[info] Java %d -> %s", d->javaMajor, java_buf);
         } else {
-            mclot_log("[WARN] %s %d", t("未找到匹配 Java，回退", "no matching Java, fallback"), d->javaMajor);
+            vt_log("[WARN] %s %d", t("未找到匹配 Java，回退", "no matching Java, fallback"), d->javaMajor);
         }
     }
 
@@ -149,8 +165,8 @@ int launch_game(const char *version_id, const VersionDetail *d) {
     argv[argc++] = "--assetsDir";   argv[argc++] = assets_dir;
     argv[argc++] = "--assetIndex";  argv[argc++] = (char *)d->assetIndexId;
     argv[argc++] = "--uuid";        argv[argc++] = uuid_arg;
-    argv[argc++] = "--accessToken"; argv[argc++] = "0";
-    argv[argc++] = "--userType";    argv[argc++] = "legacy";
+    argv[argc++] = "--accessToken"; argv[argc++] = (char *)access_arg;
+    argv[argc++] = "--userType";    argv[argc++] = (char *)user_type_arg;
 
     if (g_config.custom_text[0]) {
         argv[argc++] = "--versionType";
@@ -185,14 +201,14 @@ int launch_game(const char *version_id, const VersionDetail *d) {
         snprintf(logs_dir, sizeof(logs_dir), "%s/logs", g_config.game_dir);
         CreateDirectoryA(logs_dir, NULL);
         snprintf(latest_log, sizeof(latest_log), "%s/logs/latest.log", g_config.game_dir);
-        snprintf(jvm_log, sizeof(jvm_log), "%s/logs/mclot-jvm.log", g_config.game_dir);
+        snprintf(jvm_log, sizeof(jvm_log), "%s/logs/voxelterm-jvm.log", g_config.game_dir);
         DeleteFileA(latest_log);
 
         int rc = win32_spawn_ex(argv, game_dir_arg, jvm_log, 0,
                                 g_config.process_priority, &pid, &exit_code);
         free(classpath);
         if (rc != 0) {
-            mclot_log("[ERR] %s (rc=%d)", t("启动失败", "spawn failed"), rc);
+            vt_log("[ERR] %s (rc=%d)", t("启动失败", "spawn failed"), rc);
             return -1;
         }
 
@@ -209,12 +225,12 @@ int launch_game(const char *version_id, const VersionDetail *d) {
         win32_apply_window_opts(pid, title, set_title, 0, 0, 0, 0);
 
         if (g_config.launcher_visibility == 0) {
-            mclot_log("[OK ] %s", t("游戏已启动，正在实时追踪 logs/latest.log ...",
-                                    "Game launched. Streaming logs/latest.log ..."));
+            vt_log("[OK ] %s", t("游戏已启动，正在实时追踪 logs/latest.log ...",
+                                 "Game launched. Streaming logs/latest.log ..."));
             tui_tail_game_log(latest_log, jvm_log);
         } else {
             tui_stop_tail();
-            mclot_log("[OK ] %s", t("游戏已启动", "Game launched"));
+            vt_log("[OK ] %s", t("游戏已启动", "Game launched"));
         }
         return 0;
     } else {
@@ -229,19 +245,42 @@ int launch_game(const char *version_id, const VersionDetail *d) {
         return exit_code;
     }
 #else
-    pid_t pid;
-    int rc = posix_spawn(&pid, argv[0], NULL, NULL, argv, environ);
-    if (rc == 0) {
-        int status;
-        waitpid(pid, &status, 0);
-        exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    unsigned long pid = 0;
+    if (tui_is_active()) {
+        char logs_dir[2048], latest_log[2048], jvm_log[2048];
+        snprintf(logs_dir, sizeof(logs_dir), "%s/logs", g_config.game_dir);
+        mkdir(logs_dir, 0755);
+        snprintf(latest_log, sizeof(latest_log), "%s/logs/latest.log", g_config.game_dir);
+        snprintf(jvm_log, sizeof(jvm_log), "%s/logs/voxelterm-jvm.log", g_config.game_dir);
+        unlink(latest_log);
+
+        int rc = posix_spawn_ex(argv, game_dir_arg, jvm_log, 0,
+                                g_config.process_priority, &pid, &exit_code);
+        free(classpath);
+        if (rc != 0) {
+            vt_log("[ERR] %s (rc=%d)", t("启动失败", "spawn failed"), rc);
+            return -1;
+        }
+
+        if (g_config.launcher_visibility == 0) {
+            vt_log("[OK ] %s", t("游戏已启动，正在实时追踪 logs/latest.log ...",
+                                 "Game launched. Streaming logs/latest.log ..."));
+            tui_tail_game_log(latest_log, jvm_log);
+        } else {
+            tui_stop_tail();
+            vt_log("[OK ] %s", t("游戏已启动", "Game launched"));
+        }
+        return 0;
+    } else {
+        int rc = posix_spawn_ex(argv, game_dir_arg, NULL, 1,
+                                g_config.process_priority, &pid, &exit_code);
+        free(classpath);
+        if (rc != 0) {
+            fprintf(stderr, "%s (rc=%d)\n", t("启动失败", "spawn failed"), rc);
+            return -1;
+        }
+        printf("%s %d\n", t("游戏已退出，返回码:", "game exited with code"), exit_code);
+        return exit_code;
     }
-    free(classpath);
-    if (rc != 0) {
-        fprintf(stderr, "%s (rc=%d)\n", t("启动失败", "spawn failed"), rc);
-        return -1;
-    }
-    printf("%s %d\n", t("游戏已退出，返回码:", "game exited with code"), exit_code);
-    return exit_code;
 #endif
 }

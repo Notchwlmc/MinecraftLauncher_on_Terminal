@@ -1,4 +1,4 @@
-#include "mclot.h"
+#include "voxelterm.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,10 +12,23 @@
   #include <windows.h>
   #include <direct.h>
   #include <process.h>
+  extern int win32_spawn_ex(char *const argv[], const char *work_dir,
+                            const char *log_path, int wait_exit, int priority,
+                            unsigned long *out_pid, int *exit_code);
+#else
+  #include <unistd.h>
 #endif
 
-#define DL_THREADS 6
+#define DL_THREADS 32
 #define DL_LOGQ 1024
+
+static void sleep_ms(int ms) {
+#ifdef _WIN32
+    Sleep((DWORD)ms);
+#else
+    usleep((unsigned int)ms * 1000);
+#endif
+}
 
 static pthread_mutex_t g_dl_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int g_dl_active = 0;
@@ -23,6 +36,22 @@ static int g_dl_total = 0;
 static int g_dl_done = 0;
 static int g_dl_failed = 0;
 static char g_dl_current[256];
+
+static pthread_mutex_t g_speed_mutex = PTHREAD_MUTEX_INITIALIZER;
+static double g_dl_speed_bps = 0.0;
+
+double download_speed_bps(void) {
+    pthread_mutex_lock(&g_speed_mutex);
+    double v = g_dl_speed_bps;
+    pthread_mutex_unlock(&g_speed_mutex);
+    return v;
+}
+
+void download_set_speed(double bps) {
+    pthread_mutex_lock(&g_speed_mutex);
+    g_dl_speed_bps = bps;
+    pthread_mutex_unlock(&g_speed_mutex);
+}
 
 static pthread_mutex_t g_logq_mutex = PTHREAD_MUTEX_INITIALIZER;
 static char g_logq[DL_LOGQ][256];
@@ -71,7 +100,7 @@ void download_log_poll(void) {
         g_logq_head = (g_logq_head + 1) % DL_LOGQ;
     }
     pthread_mutex_unlock(&g_logq_mutex);
-    for (int i = 0; i < n; i++) mclot_log("%s", lines[i]);
+    for (int i = 0; i < n; i++) vt_log("%s", lines[i]);
 }
 
 static void mkdir_p(const char *path) {
@@ -272,6 +301,129 @@ static int append_asset_tasks(VersionDetail *d) {
     return 0;
 }
 
+static int aria2_available(void) {
+    static int cached = -1;
+    if (cached >= 0) return cached;
+    cached = 0;
+#ifdef _WIN32
+    FILE *fp = _popen("aria2c --version 2>&1", "r");
+#else
+    FILE *fp = popen("aria2c --version 2>&1", "r");
+#endif
+    if (fp) {
+        char buf[256];
+        if (fgets(buf, sizeof(buf), fp)) {
+            if (strstr(buf, "aria2")) cached = 1;
+        }
+#ifdef _WIN32
+        _pclose(fp);
+#else
+        pclose(fp);
+#endif
+    }
+    return cached;
+}
+
+static int write_aria2_input(const char *input_path, VersionDetail *d,
+                             const char *version_id) {
+    ensure_parent_dir(input_path);
+    FILE *fp = fopen(input_path, "w");
+    if (!fp) return -1;
+    int todo = 0;
+    for (int i = 0; i < d->task_count; i++) {
+        DownloadTask *tk = &d->tasks[i];
+        char dest[2048];
+        task_dest_path(tk, version_id, dest, sizeof(dest));
+        if (file_ok_for_task(dest, tk)) continue;
+        ensure_parent_dir(dest);
+
+        char dir[2048], out[512];
+        char *slash = strrchr(dest, '/');
+        if (slash) {
+            size_t dl = (size_t)(slash - dest);
+            if (dl >= sizeof(dir)) dl = sizeof(dir) - 1;
+            memcpy(dir, dest, dl);
+            dir[dl] = '\0';
+            snprintf(out, sizeof(out), "%s", slash + 1);
+        } else {
+            snprintf(dir, sizeof(dir), ".");
+            snprintf(out, sizeof(out), "%s", dest);
+        }
+
+        char cands[4][2048];
+        int n = http_build_url_candidates(tk->url, cands, 4);
+        if (n <= 0) {
+            snprintf(cands[0], 2048, "%s", tk->url);
+            n = 1;
+        }
+        for (int j = 0; j < n; j++) {
+            if (j > 0) fputc('\t', fp);
+            fputs(cands[j], fp);
+        }
+        fputc('\n', fp);
+        fprintf(fp, "  dir=%s\n", dir);
+        fprintf(fp, "  out=%s\n", out);
+        todo++;
+    }
+    fclose(fp);
+    return todo;
+}
+
+static int run_aria2(const char *input_path) {
+    char *argv[64];
+    int argc = 0;
+
+    argv[argc++] = (char *)"aria2c";
+    argv[argc++] = (char *)"-i";
+    argv[argc++] = (char *)input_path;
+    argv[argc++] = (char *)"-j";
+    argv[argc++] = (char *)"32";
+    argv[argc++] = (char *)"-x";
+    argv[argc++] = (char *)"8";
+    argv[argc++] = (char *)"-s";
+    argv[argc++] = (char *)"8";
+    argv[argc++] = (char *)"-k";
+    argv[argc++] = (char *)"1M";
+    argv[argc++] = (char *)"--continue=true";
+    argv[argc++] = (char *)"--file-allocation=none";
+    argv[argc++] = (char *)"--console-log-level=error";
+    argv[argc++] = (char *)"--show-console-readout=false";
+    argv[argc++] = (char *)"--summary-interval=0";
+    argv[argc++] = (char *)"--download-result=hide";
+    argv[argc++] = (char *)"--auto-file-renaming=false";
+    argv[argc++] = (char *)"--allow-overwrite=true";
+    argv[argc++] = (char *)"--retry-wait=1";
+    argv[argc++] = (char *)"--max-tries=3";
+    argv[argc++] = (char *)"--connect-timeout=5";
+    argv[argc++] = (char *)"--timeout=15";
+    argv[argc++] = (char *)"--async-dns=true";
+    argv[argc++] = (char *)"--enable-rpc=true";
+    argv[argc++] = (char *)"--rpc-listen-all=false";
+    argv[argc++] = (char *)"--rpc-listen-port=6800";
+    argv[argc++] = (char *)"--rpc-secret=voxelterm";
+    argv[argc++] = (char *)"--rpc-allow-origin-all=true";
+    argv[argc] = NULL;
+
+    unsigned long pid = 0;
+    int ec = 0;
+#ifdef _WIN32
+    int rc = win32_spawn_ex(argv, NULL, NULL, 1, 2, &pid, &ec);
+#else
+    int rc = posix_spawn_ex(argv, NULL, NULL, 1, 2, &pid, &ec);
+#endif
+    return (rc == 0 && ec == 0) ? 0 : -1;
+}
+
+static volatile int g_aria2_done = 0;
+static char g_aria2_input[2048];
+
+static void *aria2_runner_thread(void *arg) {
+    (void)arg;
+    run_aria2(g_aria2_input);
+    g_aria2_done = 1;
+    return NULL;
+}
+
 typedef struct {
     VersionDetail *d;
     const char *version_id;
@@ -302,42 +454,45 @@ static void *worker_fn(void *arg) {
             ok = 1;
         } else {
             ensure_parent_dir(dest);
-            for (int attempt = 0; attempt < 3 && !ok; attempt++) {
-                if (attempt > 0) {
-#ifdef _WIN32
-                    Sleep(150 * attempt);
-#else
-                    usleep(150000 * attempt);
-#endif
-                }
-                if (http_download_file(tk->url, dest) == 0) {
-                    if (verify_sha1(dest, tk->sha1)) {
-                        ok = 1;
-                    } else {
-                        remove(dest);
-                    }
+            for (int attempt = 0; attempt < 2 && !ok; attempt++) {
+                if (attempt > 0) sleep_ms(100);
+                if (http_download_file(tk->url, dest) == 0 &&
+                    verify_sha1(dest, tk->sha1)) {
+                    ok = 1;
+                } else {
+                    remove(dest);
                 }
             }
         }
 
+        pthread_mutex_lock(&g_dl_mutex);
+        g_dl_done++;
+        if (!ok) g_dl_failed++;
+        pthread_mutex_unlock(&g_dl_mutex);
+
         if (!ok) {
             download_log_worker("[ERR] %s: %s",
                                 t("下载或校验失败", "download/verify failed"), tk->path);
-            pthread_mutex_lock(&g_dl_mutex);
-            g_dl_failed++;
-            g_dl_done++;
-            pthread_mutex_unlock(&g_dl_mutex);
-        } else {
-            pthread_mutex_lock(&g_dl_mutex);
-            g_dl_done++;
-            pthread_mutex_unlock(&g_dl_mutex);
         }
     }
     return NULL;
 }
 
+static void prepare_fast_hosts(VersionDetail *d) {
+    const char *sample[4] = {0, 0, 0, 0};
+    for (int i = 0; i < d->task_count; i++) {
+        int type = http_detect_type(d->tasks[i].url);
+        if (type >= 0 && type < 4 && !sample[type])
+            sample[type] = d->tasks[i].url;
+    }
+    for (int t = 0; t < 4; t++) {
+        if (sample[t]) http_benchmark_type(t, sample[t]);
+    }
+}
+
 int download_version(VersionDetail *d, const char *version_id) {
     if (d->assetIndexUrl[0]) {
+        http_benchmark_type(HTTP_TYPE_META, d->assetIndexUrl);
         if (download_asset_index(d) != 0) return -1;
         if (append_asset_tasks(d) != 0) return -1;
     } else {
@@ -346,6 +501,8 @@ int download_version(VersionDetail *d, const char *version_id) {
                               "no assetIndex, skipping assets"));
     }
 
+    prepare_fast_hosts(d);
+
     pthread_mutex_lock(&g_dl_mutex);
     g_dl_active = 1;
     g_dl_total = d->task_count;
@@ -353,6 +510,36 @@ int download_version(VersionDetail *d, const char *version_id) {
     g_dl_failed = 0;
     g_dl_current[0] = '\0';
     pthread_mutex_unlock(&g_dl_mutex);
+
+    if (aria2_available()) {
+        char input_path[2048];
+        snprintf(input_path, sizeof(input_path), "%s/logs/aria2-input.txt",
+                 g_config.game_dir);
+        int todo = write_aria2_input(input_path, d, version_id);
+        if (todo > 0) {
+            download_log_worker("[info] aria2c: %d files", todo);
+            pthread_mutex_lock(&g_dl_mutex);
+            snprintf(g_dl_current, sizeof(g_dl_current),
+                     "aria2c (%d files)...", todo);
+            pthread_mutex_unlock(&g_dl_mutex);
+
+            snprintf(g_aria2_input, sizeof(g_aria2_input), "%s", input_path);
+            g_aria2_done = 0;
+
+            pthread_t ath;
+            if (pthread_create(&ath, NULL, aria2_runner_thread, NULL) == 0) {
+                while (!g_aria2_done) {
+                    download_set_speed(http_aria2_get_speed());
+                    sleep_ms(200);
+                }
+                pthread_join(ath, NULL);
+            } else {
+                run_aria2(input_path);
+            }
+            download_set_speed(0.0);
+        }
+        remove(input_path);
+    }
 
     WorkCtx ctx;
     ctx.d = d;
@@ -368,6 +555,8 @@ int download_version(VersionDetail *d, const char *version_id) {
         pthread_create(&th[i], NULL, worker_fn, &ctx);
     for (int i = 0; i < nthreads; i++)
         pthread_join(th[i], NULL);
+
+    download_set_speed(0.0);
 
     int failed;
     pthread_mutex_lock(&g_dl_mutex);

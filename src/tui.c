@@ -1,4 +1,5 @@
-#include "mclot.h"
+#include "voxelterm.h"
+#include "auth.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +18,8 @@
   #include <termios.h>
   #include <unistd.h>
   #include <fcntl.h>
+  #include <sys/ioctl.h>
+  #include <signal.h>
 #endif
 
 #define MODE_NORMAL  0
@@ -85,6 +88,18 @@ static TuiState g;
 static int g_tui_active = 0;
 static char g_frame[524288];
 static int cat_counts[CAT_COUNT];
+
+#ifndef _WIN32
+static struct termios g_orig_tio;
+static int g_have_orig_tio = 0;
+static int g_orig_stdin_flags = -1;
+static volatile sig_atomic_t g_winch_flag = 0;
+
+static void on_sigwinch(int sig) {
+    (void)sig;
+    g_winch_flag = 1;
+}
+#endif
 
 typedef struct {
     char version_id[64];
@@ -314,8 +329,8 @@ static void set_category(int cat) {
     g.selected = 0;
     g.top = 0;
     rebuild_filter();
-    mclot_log("[OK ] %s: %s (%d/%d)",
-              t("切换分类", "category"), cat_display(cat), g.vis_count, g.entry_count);
+    vt_log("[OK ] %s: %s (%d/%d)",
+           t("切换分类", "category"), cat_display(cat), g.vis_count, g.entry_count);
 }
 
 static void app(char **p, char *end, const char *fmt, ...) {
@@ -370,9 +385,9 @@ static int is_installed(const char *id) {
 
 static void do_save_config(void) {
     if (config_save() == 0)
-        mclot_log("[OK ] %s (~/.mclot.conf)", t("配置已保存", "Config saved"));
+        vt_log("[OK ] %s (~/.voxelterm.conf)", t("配置已保存", "Config saved"));
     else
-        mclot_log("[ERR] %s", t("保存配置失败", "Config save failed"));
+        vt_log("[ERR] %s", t("保存配置失败", "Config save failed"));
 }
 
 static void try_quit(void) {
@@ -385,9 +400,9 @@ static void try_quit(void) {
             return;
         }
         g.quit_confirm_until = now + 3000ULL;
-        mclot_log("[WARN] %s",
-                  t("下载正在进行，再按一次 Esc 或 q 确认退出",
-                    "Download in progress; press Esc or q again to quit"));
+        vt_log("[WARN] %s",
+               t("下载正在进行，再按一次 Esc 或 q 确认退出",
+                 "Download in progress; press Esc or q again to quit"));
         return;
     }
     g.quit = 1;
@@ -440,16 +455,22 @@ fail:
 
 static void start_install_or_launch(const char *ver_id, int do_launch) {
     if (g_job_active) {
-        mclot_log("[WARN] %s", t("已有下载任务进行中", "download already running"));
+        vt_log("[WARN] %s", t("已有下载任务进行中", "download already running"));
+        return;
+    }
+    if (do_launch && !g_config.owner_verified) {
+        vt_log("[ERR] %s",
+               t("必须先完成正版登录验证：:login 或 ./voxelterm --login",
+                 "Microsoft ownership verification required first: :login or ./voxelterm --login"));
         return;
     }
     if (!ver_id || !*ver_id) {
-        mclot_log("[ERR] %s", t("未指定版本", "no version specified"));
+        vt_log("[ERR] %s", t("未指定版本", "no version specified"));
         return;
     }
     char *url = manifest_get_url(g.entries, g.entry_count, ver_id);
     if (!url) {
-        mclot_log("[ERR] %s: %s", t("找不到版本", "version not found"), ver_id);
+        vt_log("[ERR] %s: %s", t("找不到版本", "version not found"), ver_id);
         return;
     }
 
@@ -470,7 +491,7 @@ static void start_install_or_launch(const char *ver_id, int do_launch) {
     pthread_mutex_unlock(&g_job_mutex);
 
     pthread_create(&g_job_thread, NULL, job_thread_fn, ja);
-    mclot_log("[info] %s %s", t("已开始后台下载", "started background download"), ver_id);
+    vt_log("[info] %s %s", t("已开始后台下载", "started background download"), ver_id);
 }
 
 static void poll_job(void) {
@@ -497,14 +518,14 @@ static void poll_job(void) {
     g_job_active = 0;
 
     if (!ok) {
-        mclot_log("[ERR] %s: %s", t("任务失败", "task failed"), err);
+        vt_log("[ERR] %s: %s", t("任务失败", "task failed"), err);
         return;
     }
 
-    mclot_log("[OK ] %s: %s", t("下载完成", "Download complete"), g_job_version);
+    vt_log("[OK ] %s: %s", t("下载完成", "Download complete"), g_job_version);
     if (g_job_launch) {
-        mclot_log("[info] %s %s (%s)...",
-                  t("正在启动", "Launching"), g_job_version, g_config.username);
+        vt_log("[info] %s %s (%s)...",
+               t("正在启动", "Launching"), g_job_version, g_config.username);
         launch_game(g_job_version, &d);
         rebuild_filter();
         if (g_config.launcher_visibility == 2) g.quit = 1;
@@ -515,7 +536,7 @@ static void poll_job(void) {
 static int g_cmdline_nonempty(void) {
     for (const char *p = g.cmdline; *p; p++)
         if (!isspace((unsigned char)*p)) return 1;
-    mclot_log("[ERR] %s", t("内容不能为空", "value cannot be empty"));
+    vt_log("[ERR] %s", t("内容不能为空", "value cannot be empty"));
     return 0;
 }
 
@@ -587,13 +608,13 @@ static void apply_edit(void) {
         char *e = s + strlen(s);
         while (e > s && isspace((unsigned char)e[-1])) *--e = '\0';
         if (!*s) {
-            mclot_log("[ERR] %s", t("用户名不能为空", "username cannot be empty"));
+            vt_log("[ERR] %s", t("用户名不能为空", "username cannot be empty"));
             return;
         }
         snprintf(g_config.username, sizeof(g_config.username), "%s", s);
         config_sync_uuid();
         do_save_config();
-        mclot_log("[OK ] %s = %s", t("用户名", "username"), g_config.username);
+        vt_log("[OK ] %s = %s", t("用户名", "username"), g_config.username);
     } else if (g.edit_field == 1) {
         char in[128];
         snprintf(in, sizeof(in), "%s", g.cmdline);
@@ -605,73 +626,73 @@ static void apply_edit(void) {
             g_config.use_custom_uuid = false;
             config_sync_uuid();
             do_save_config();
-            mclot_log("[OK ] %s", t("UUID 模式已设为自动 (离线 MD5)", "UUID mode = Auto (offline MD5)"));
+            vt_log("[OK ] %s", t("UUID 模式已设为自动 (离线 MD5)", "UUID mode = Auto (offline MD5)"));
         } else {
             char norm[33];
             if (!uuid_normalize(s, norm)) {
-                mclot_log("[ERR] %s", t("UUID 无效（需要 32 位十六进制，可带连字符）",
-                                        "invalid UUID (need 32 hex chars, dashes optional)"));
+                vt_log("[ERR] %s", t("UUID 无效（需要 32 位十六进制，可带连字符）",
+                                     "invalid UUID (need 32 hex chars, dashes optional)"));
                 return;
             }
             strcpy(g_config.uuid, norm);
             g_config.use_custom_uuid = true;
             do_save_config();
-            mclot_log("[OK ] %s", t("自定义 UUID 已应用", "custom UUID applied"));
+            vt_log("[OK ] %s", t("自定义 UUID 已应用", "custom UUID applied"));
         }
     } else if (g.edit_field == 2) {
         int m = atoi(g.cmdline);
         if (m < 256 || m > 65536) {
-            mclot_log("[ERR] %s", t("最大内存必须在 256 到 65536 MB 之间",
-                                    "max memory must be 256..65536 MB"));
+            vt_log("[ERR] %s", t("最大内存必须在 256 到 65536 MB 之间",
+                                 "max memory must be 256..65536 MB"));
             return;
         }
         if (m < g_config.min_memory_mb) g_config.min_memory_mb = m;
         g_config.max_memory_mb = m;
         do_save_config();
-        mclot_log("[OK ] %s = %d MB", t("最大内存", "max_memory"), m);
+        vt_log("[OK ] %s = %d MB", t("最大内存", "max_memory"), m);
     } else if (g.edit_field == 3) {
         int m = atoi(g.cmdline);
         if (m < 128 || m > 65536) {
-            mclot_log("[ERR] %s", t("最小内存必须在 128 到 65536 MB 之间",
-                                    "min memory must be 128..65536 MB"));
+            vt_log("[ERR] %s", t("最小内存必须在 128 到 65536 MB 之间",
+                                 "min memory must be 128..65536 MB"));
             return;
         }
         if (m > g_config.max_memory_mb) {
-            mclot_log("[ERR] %s", t("最小内存不能大于最大内存",
-                                    "min memory cannot exceed max memory"));
+            vt_log("[ERR] %s", t("最小内存不能大于最大内存",
+                                 "min memory cannot exceed max memory"));
             return;
         }
         g_config.min_memory_mb = m;
         do_save_config();
-        mclot_log("[OK ] %s = %d MB", t("最小内存", "min_memory"), m);
+        vt_log("[OK ] %s = %d MB", t("最小内存", "min_memory"), m);
     } else if (g.edit_field == 5) {
         if (!g_cmdline_nonempty()) return;
         snprintf(g_config.window_title_custom, sizeof(g_config.window_title_custom), "%s", g.cmdline);
         do_save_config();
-        mclot_log("[OK ] %s = %s", t("窗口标题", "window title"), g_config.window_title_custom);
+        vt_log("[OK ] %s = %s", t("窗口标题", "window title"), g_config.window_title_custom);
     } else if (g.edit_field == 6) {
         if (!g_cmdline_nonempty()) return;
         snprintf(g_config.custom_text, sizeof(g_config.custom_text), "%s", g.cmdline);
         do_save_config();
-        mclot_log("[OK ] %s = %s", t("自定义文本", "custom text"), g_config.custom_text);
+        vt_log("[OK ] %s = %s", t("自定义文本", "custom text"), g_config.custom_text);
     } else if (g.edit_field == 7) {
         int w = atoi(g.cmdline);
         if (w < 320 || w > 7680) {
-            mclot_log("[ERR] %s", t("宽度必须在 320 到 7680 之间", "width must be 320..7680"));
+            vt_log("[ERR] %s", t("宽度必须在 320 到 7680 之间", "width must be 320..7680"));
             return;
         }
         g_config.window_width = w;
         do_save_config();
-        mclot_log("[OK ] %s = %d", t("窗口宽度", "window width"), w);
+        vt_log("[OK ] %s = %d", t("窗口宽度", "window width"), w);
     } else if (g.edit_field == 8) {
         int h = atoi(g.cmdline);
         if (h < 240 || h > 4320) {
-            mclot_log("[ERR] %s", t("高度必须在 240 到 4320 之间", "height must be 240..4320"));
+            vt_log("[ERR] %s", t("高度必须在 240 到 4320 之间", "height must be 240..4320"));
             return;
         }
         g_config.window_height = h;
         do_save_config();
-        mclot_log("[OK ] %s = %d", t("窗口高度", "window height"), h);
+        vt_log("[OK ] %s = %d", t("窗口高度", "window height"), h);
     }
 
     g.edit_field = -1;
@@ -682,26 +703,28 @@ static void apply_edit(void) {
 static void switch_language(int lang) {
     g_config.lang = (lang == 1) ? 1 : 0;
     do_save_config();
-    mclot_log("[OK ] %s", t("语言已切换为中文", "Language switched to English"));
+    vt_log("[OK ] %s", t("语言已切换为中文", "Language switched to English"));
 }
 
 static void cmd_help(void) {
-    mclot_log("== %s ==", t("MCLOT 帮助", "MCLOT Help"));
-    mclot_log("m / :menu = %s", t("打开控制中心菜单", "MusicFox-style Control Center"));
-    mclot_log("%s", t("分类: 1=最近 2=正式 3=快照 4=愚人节 5=远古 6=全部  [ ] / h l 切换",
-                      "Category: 1=Recent 2=Release 3=Snapshot 4=April 5=Legacy 6=All  [ ] / h l cycle"));
-    mclot_log("%s", t("普通模式: j/k 移动 | gg/G 顶/底 | Ctrl-D/U 半页 | Tab 切换面板",
-                      "Normal: j/k move | gg/G top/bottom | Ctrl-D/U half-page | Tab switch pane"));
-    mclot_log("%s", t("          Enter 启动 | i 安装 | / 搜索 | n 下一个 | s 保存配置",
-                      "        Enter launch | i install | / search | n next | s save config"));
-    mclot_log("%s", t("          : 命令 | yy 复制 ID | p 粘贴为 :launch | ? 帮助",
-                      "        : command | yy yank id | p paste as :launch | ? help"));
-    mclot_log("%s", t("          r 重载清单 | Esc 返回/清空搜索/退出 | q 退出",
-                      "        r reload manifest | Esc back/clear/quit | q quit"));
-    mclot_log("%s", t("命令: :menu  :account  :launchopts  :language zh|en  :username <名>  :uuid <auto|hex>",
-                      "Commands: :menu  :account  :launchopts  :language zh|en  :username <name>  :uuid <auto|hex>"));
-    mclot_log("%s", t("      :cat recent|release|snapshot|april|legacy|all  :set k=v  :reload/:e  :clear  :w  :q",
-                      "      :cat recent|release|snapshot|april|legacy|all  :set k=v  :reload/:e  :clear  :w  :q"));
+    vt_log("== %s ==", t("VoxelTerm 帮助", "VoxelTerm Help"));
+    vt_log("%s", t("声明: VoxelTerm 是独立第三方项目，与 Mojang Studios、Microsoft 及 Minecraft 官方无任何关联或认可关系。",
+                   "Disclaimer: VoxelTerm is an independent third-party project. Not affiliated with, endorsed by, or approved by Mojang Studios or Microsoft."));
+    vt_log(":login = %s", t("必须先完成微软正版登录验证", "Microsoft ownership verification is required first"));
+    vt_log("%s", t("分类: 1=最近 2=正式 3=快照 4=愚人节 5=远古 6=全部  [ ] / h l 切换",
+                   "Category: 1=Recent 2=Release 3=Snapshot 4=April 5=Legacy 6=All  [ ] / h l cycle"));
+    vt_log("%s", t("普通模式: j/k 移动 | gg/G 顶/底 | Ctrl-D/U 半页 | Tab 切换面板",
+                   "Normal: j/k move | gg/G top/bottom | Ctrl-D/U half-page | Tab switch pane"));
+    vt_log("%s", t("          Enter 启动 | i 安装 | / 搜索 | n 下一个 | s 保存配置",
+                   "        Enter launch | i install | / search | n next | s save config"));
+    vt_log("%s", t("          : 命令 | yy 复制 ID | p 粘贴为 :launch | ? 帮助",
+                   "        : command | yy yank id | p paste as :launch | ? help"));
+    vt_log("%s", t("          r 重载清单 | Esc 返回/清空搜索/退出 | q 退出",
+                   "        r reload manifest | Esc back/clear/quit | q quit"));
+    vt_log("%s", t("命令: :login  :menu  :account  :launchopts  :language zh|en  :username <名>  :uuid <auto|hex>",
+                   "Commands: :login  :menu  :account  :launchopts  :language zh|en  :username <name>  :uuid <auto|hex>"));
+    vt_log("%s", t("      :cat recent|release|snapshot|april|legacy|all  :set k=v  :reload/:e  :clear  :w  :q",
+                   "      :cat recent|release|snapshot|april|legacy|all  :set k=v  :reload/:e  :clear  :w  :q"));
     show_toast(4, "%s", t("帮助已输出到日志", "Help printed to log"));
 }
 
@@ -726,28 +749,33 @@ static void execute_command(const char *raw) {
         try_quit();
         return;
     }
-    if (!strcmp(c, "auth") || !strcmp(c, "login")) {
-        char name[64] = {0};
-        char uuid[64] = {0};
-        char token[4096] = {0};
-        mclot_log("[info] %s", t("开始 Microsoft 正版登录...", "Starting Microsoft login..."));
-        if (auth_login_xbox(name, sizeof(name), uuid, sizeof(uuid),
-                            token, sizeof(token)) == 0) {
-            mclot_log("[OK ] %s: %s", t("已切换为正版账号", "Online account active"), name);
-        } else {
-            mclot_log("[ERR] %s", t("正版登录失败", "Microsoft login failed"));
-        }
-        return;
-    }
     if (!strcmp(c, "help") || !strcmp(c, "h") || !strcmp(c, "?")) {
         cmd_help();
+        return;
+    }
+    if (!strcmp(c, "login") || !strcmp(c, "auth")) {
+        vt_log("[info] %s", t("开始微软设备码登录...", "Starting Microsoft device code login..."));
+        AuthResult ar;
+        if (auth_device_code_login(&ar) != 0) {
+            vt_log("[ERR] %s", t("正版登录失败", "Microsoft login failed"));
+        } else {
+            g_config.owner_verified = true;
+            g_config.login_method = 1;
+            snprintf(g_config.mc_access_token, sizeof(g_config.mc_access_token), "%s", ar.access_token);
+            snprintf(g_config.mc_uuid, sizeof(g_config.mc_uuid), "%s", ar.uuid);
+            snprintf(g_config.mc_username, sizeof(g_config.mc_username), "%s", ar.username);
+            snprintf(g_config.username, sizeof(g_config.username), "%s", ar.username);
+            do_save_config();
+            vt_log("[OK ] %s: %s", t("正版登录成功", "Microsoft login success"), ar.username);
+            vt_log("[OK ] UUID: %s", ar.uuid);
+        }
         return;
     }
     if (!strcmp(c, "lang") || !strcmp(c, "language")) {
         if (argc >= 2) {
             if (str_ieq(argv[1], "en") || !strcmp(argv[1], "1")) switch_language(1);
             else if (str_ieq(argv[1], "zh") || !strcmp(argv[1], "0")) switch_language(0);
-            else mclot_log("[ERR] %s: lang zh|en", t("用法错误", "usage"));
+            else vt_log("[ERR] %s: lang zh|en", t("用法错误", "usage"));
         } else switch_language(g_config.lang ? 0 : 1);
         return;
     }
@@ -755,14 +783,14 @@ static void execute_command(const char *raw) {
         g.view = VIEW_MENU;
         g.menu_sel = 0;
         g.mode = MODE_NORMAL;
-        mclot_log("[OK ] %s", t("已打开控制中心菜单", "Opened Control Center"));
+        vt_log("[OK ] %s", t("已打开控制中心菜单", "Opened Control Center"));
         return;
     }
     if (!strcmp(c, "launchopts") || !strcmp(c, "launch_options")) {
         g.view = VIEW_LAUNCH;
         g.launch_sel = 0;
         g.mode = MODE_NORMAL;
-        mclot_log("[OK ] %s", t("已打开启动设置", "Opened Launch Settings"));
+        vt_log("[OK ] %s", t("已打开启动设置", "Opened Launch Settings"));
         return;
     }
     if (!strcmp(c, "account") || !strcmp(c, "user") || !strcmp(c, "uuid")) {
@@ -770,54 +798,54 @@ static void execute_command(const char *raw) {
             g.view = VIEW_ACCOUNT;
             g.acct_sel = 0;
             g.mode = MODE_NORMAL;
-            mclot_log("[OK ] %s", t("已打开账号设置", "Opened Account Setup"));
+            vt_log("[OK ] %s", t("已打开账号设置", "Opened Account Setup"));
             return;
         }
         if (argc < 2) {
             char dashed[40];
             uuid_dashed(g_config.uuid, dashed);
-            mclot_log("[info] UUID %s=%s %s", t("模式", "mode"),
-                      g_config.use_custom_uuid ? t("自定义", "custom") : t("自动", "auto"), dashed);
+            vt_log("[info] UUID %s=%s %s", t("模式", "mode"),
+                   g_config.use_custom_uuid ? t("自定义", "custom") : t("自动", "auto"), dashed);
             return;
         }
         if (!strcmp(argv[1], "auto")) {
             g_config.use_custom_uuid = false;
             config_sync_uuid();
             do_save_config();
-            mclot_log("[OK ] %s", t("UUID 模式 = 自动", "UUID mode = Auto"));
+            vt_log("[OK ] %s", t("UUID 模式 = 自动", "UUID mode = Auto"));
         } else {
             char norm[33];
             if (!uuid_normalize(argv[1], norm)) {
-                mclot_log("[ERR] %s", t("UUID 无效", "invalid UUID"));
+                vt_log("[ERR] %s", t("UUID 无效", "invalid UUID"));
                 return;
             }
             strcpy(g_config.uuid, norm);
             g_config.use_custom_uuid = true;
             do_save_config();
-            mclot_log("[OK ] %s", t("自定义 UUID 已应用", "custom UUID applied"));
+            vt_log("[OK ] %s", t("自定义 UUID 已应用", "custom UUID applied"));
         }
         return;
     }
     if (!strcmp(c, "username")) {
         if (argc < 2) {
-            mclot_log("[info] %s = %s", t("用户名", "username"), g_config.username);
+            vt_log("[info] %s = %s", t("用户名", "username"), g_config.username);
             return;
         }
         snprintf(g_config.username, sizeof(g_config.username), "%s", argv[1]);
         config_sync_uuid();
         do_save_config();
-        mclot_log("[OK ] %s = %s", t("用户名", "username"), g_config.username);
+        vt_log("[OK ] %s = %s", t("用户名", "username"), g_config.username);
         return;
     }
     if (!strcmp(c, "cat") || !strcmp(c, "category") || !strcmp(c, "filter")) {
         if (argc < 2) {
-            mclot_log("[ERR] %s", t("用法: :cat recent|release|snapshot|april|legacy|all",
-                                    "usage: :cat recent|release|snapshot|april|legacy|all"));
+            vt_log("[ERR] %s", t("用法: :cat recent|release|snapshot|april|legacy|all",
+                                 "usage: :cat recent|release|snapshot|april|legacy|all"));
             return;
         }
         int cat = cat_from_arg(argv[1]);
         if (cat < 0) {
-            mclot_log("[ERR] %s: %s", t("未知分类", "unknown category"), argv[1]);
+            vt_log("[ERR] %s: %s", t("未知分类", "unknown category"), argv[1]);
             return;
         }
         set_category(cat);
@@ -826,7 +854,7 @@ static void execute_command(const char *raw) {
     if (!strcmp(c, "clear") || !strcmp(c, "noh")) {
         g.search[0] = '\0';
         rebuild_filter();
-        mclot_log("[OK ] %s", t("已清除搜索", "search cleared"));
+        vt_log("[OK ] %s", t("已清除搜索", "search cleared"));
         return;
     }
     if (!strcmp(c, "w") || !strcmp(c, "write") || !strcmp(c, "save")) {
@@ -834,7 +862,7 @@ static void execute_command(const char *raw) {
         return;
     }
     if (!strcmp(c, "e") || !strcmp(c, "reload")) {
-        mclot_log("[info] %s", t("正在重新加载版本清单...", "Reloading manifest..."));
+        vt_log("[info] %s", t("正在重新加载版本清单...", "Reloading manifest..."));
         VersionEntry *ne = NULL;
         int nc = 0;
         if (manifest_fetch(&ne, &nc) == 0) {
@@ -843,46 +871,46 @@ static void execute_command(const char *raw) {
             g.entry_count = nc;
             recompute_counts();
             rebuild_filter();
-            mclot_log("[OK ] %s %d %s", t("已加载", "Loaded"), nc, t("个版本", "versions"));
+            vt_log("[OK ] %s %d %s", t("已加载", "Loaded"), nc, t("个版本", "versions"));
         } else {
-            mclot_log("[ERR] %s", t("重载清单失败", "manifest reload failed"));
+            vt_log("[ERR] %s", t("重载清单失败", "manifest reload failed"));
         }
         return;
     }
     if (!strcmp(c, "set")) {
-        if (argc < 2) { mclot_log("[ERR] %s", t("用法: set key=value", "usage: set key=value")); return; }
+        if (argc < 2) { vt_log("[ERR] %s", t("用法: set key=value", "usage: set key=value")); return; }
         char *eq = strchr(argv[1], '=');
-        if (!eq) { mclot_log("[ERR] %s", t("需要 key=value 格式", "expected key=value")); return; }
+        if (!eq) { vt_log("[ERR] %s", t("需要 key=value 格式", "expected key=value")); return; }
         *eq = '\0';
         const char *k = argv[1], *v = eq + 1;
         if (!strcmp(k, "max_memory")) {
             int m = atoi(v);
-            if (m < 256 || m > 65536) { mclot_log("[ERR] invalid max_memory"); return; }
+            if (m < 256 || m > 65536) { vt_log("[ERR] invalid max_memory"); return; }
             if (m < g_config.min_memory_mb) g_config.min_memory_mb = m;
             g_config.max_memory_mb = m;
             do_save_config();
-            mclot_log("[OK ] %s = %d MB", t("最大内存", "max_memory"), m);
+            vt_log("[OK ] %s = %d MB", t("最大内存", "max_memory"), m);
         } else if (!strcmp(k, "min_memory")) {
             int m = atoi(v);
-            if (m < 128 || m > g_config.max_memory_mb) { mclot_log("[ERR] invalid min_memory"); return; }
+            if (m < 128 || m > g_config.max_memory_mb) { vt_log("[ERR] invalid min_memory"); return; }
             g_config.min_memory_mb = m;
             do_save_config();
-            mclot_log("[OK ] %s = %d MB", t("最小内存", "min_memory"), m);
+            vt_log("[OK ] %s = %d MB", t("最小内存", "min_memory"), m);
         } else if (!strcmp(k, "java")) {
             snprintf(g_config.java_path, sizeof(g_config.java_path), "%s", v);
             do_save_config();
-            mclot_log("[OK ] java = %s", g_config.java_path);
+            vt_log("[OK ] java = %s", g_config.java_path);
         } else if (!strcmp(k, "username")) {
             snprintf(g_config.username, sizeof(g_config.username), "%s", v);
             config_sync_uuid();
             do_save_config();
-            mclot_log("[OK ] %s = %s", t("用户名", "username"), g_config.username);
+            vt_log("[OK ] %s = %s", t("用户名", "username"), g_config.username);
         } else if (!strcmp(k, "game_dir")) {
             snprintf(g_config.game_dir, sizeof(g_config.game_dir), "%s", v);
             do_save_config();
-            mclot_log("[OK ] game_dir = %s", g_config.game_dir);
+            vt_log("[OK ] game_dir = %s", g_config.game_dir);
         } else {
-            mclot_log("[ERR] %s: %s", t("未知配置项", "unknown key"), k);
+            vt_log("[ERR] %s: %s", t("未知配置项", "unknown key"), k);
         }
         return;
     }
@@ -898,7 +926,7 @@ static void execute_command(const char *raw) {
         start_install_or_launch(id, 1);
         return;
     }
-    mclot_log("[ERR] %s: %s", t("未知命令", "unknown command"), c);
+    vt_log("[ERR] %s: %s", t("未知命令", "unknown command"), c);
 }
 
 void tui_tail_game_log(const char *latest_log, const char *jvm_log) {
@@ -972,6 +1000,18 @@ static int tui_poll_game_log(void) {
         GetFileAttributesExA(g.tail_jvm, GetFileExInfoStandard, &fad) &&
         (fad.nFileSizeHigh > 0 || fad.nFileSizeLow > 0))
         chosen = g.tail_jvm;
+#else
+    FILE *fp = NULL;
+    if (g.tail_latest[0] && (fp = fopen(g.tail_latest, "rb")) != NULL) {
+        fseek(fp, 0, SEEK_END);
+        if (ftell(fp) > 0) chosen = g.tail_latest;
+        fclose(fp);
+    }
+    if (!chosen && g.tail_jvm[0] && (fp = fopen(g.tail_jvm, "rb")) != NULL) {
+        fseek(fp, 0, SEEK_END);
+        if (ftell(fp) > 0) chosen = g.tail_jvm;
+        fclose(fp);
+    }
 #endif
     if (!chosen) return 0;
     if (strcmp(g.tail_current, chosen) != 0) {
@@ -1026,26 +1066,29 @@ static int tui_getch(void) {
     }
     return c;
 #else
-    int c = getchar();
+    unsigned char c;
+    ssize_t n = read(STDIN_FILENO, &c, 1);
+    if (n <= 0) return 0;
+
     if (c == 27) {
-        int c2 = getchar();
-        if (c2 == '[') {
-            int c3 = getchar();
-            switch (c3) {
-            case 'A': return KEY_UP;
-            case 'B': return KEY_DOWN;
-            case 'C': return KEY_RIGHT;
-            case 'D': return KEY_LEFT;
-            case 'H': return KEY_HOME;
-            case 'F': return KEY_END;
-            case '3': { int c4 = getchar(); (void)c4; return KEY_DEL; }
-            case '5': { int c4 = getchar(); (void)c4; return KEY_PGUP; }
-            case '6': { int c4 = getchar(); (void)c4; return KEY_PGDN; }
-            }
+        unsigned char s1, s2;
+        if (read(STDIN_FILENO, &s1, 1) != 1) return 27;
+        if (s1 != '[') return 27;
+        if (read(STDIN_FILENO, &s2, 1) != 1) return 27;
+        switch (s2) {
+        case 'A': return KEY_UP;
+        case 'B': return KEY_DOWN;
+        case 'C': return KEY_RIGHT;
+        case 'D': return KEY_LEFT;
+        case 'H': return KEY_HOME;
+        case 'F': return KEY_END;
+        case '3': { unsigned char s3; (void)read(STDIN_FILENO, &s3, 1); return KEY_DEL; }
+        case '5': { unsigned char s3; (void)read(STDIN_FILENO, &s3, 1); return KEY_PGUP; }
+        case '6': { unsigned char s3; (void)read(STDIN_FILENO, &s3, 1); return KEY_PGDN; }
+        default: return 0;
         }
-        return 27;
     }
-    return c;
+    return (int)c;
 #endif
 }
 
@@ -1080,12 +1123,19 @@ static void tui_redraw(void) {
         g.cols = csbi.srWindow.Right - csbi.srWindow.Left + 1;
         g.rows = csbi.srWindow.Bottom - csbi.srWindow.Top + 1;
     }
+#else
+    struct winsize ws;
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 &&
+        ws.ws_col > 0 && ws.ws_row > 0) {
+        g.cols = ws.ws_col;
+        g.rows = ws.ws_row;
+    }
 #endif
     if (g.cols < 70 || g.rows < 14) {
         char *p = g_frame, *end = g_frame + sizeof(g_frame);
         app(&p, end, "\x1b[2J\x1b[H");
         app(&p, end, "%s (%dx%d)\r\n",
-            t("MCLOT: 终端太小，至少需要 70x14", "MCLOT: terminal too small. Need at least 70x14"),
+            t("VoxelTerm: 终端太小，至少需要 70x14", "VoxelTerm: terminal too small. Need at least 70x14"),
             g.cols, g.rows);
         app(&p, end, "\x1b[?25l");
         fwrite(g_frame, 1, (size_t)(p - g_frame), stdout);
@@ -1112,14 +1162,15 @@ static void tui_redraw(void) {
     int title_w = toast_active ? (W - toast_w) : W;
     app(&p, end, "\x1b[36;1m");
     if (g.view == VIEW_MENU) {
-        app_fit(&p, end, t(" MCLOT | 控制中心菜单 ", " MCLOT | Control Center "), title_w);
+        app_fit(&p, end, t(" VoxelTerm | 控制中心菜单 ", " VoxelTerm | Control Center "), title_w);
     } else if (g.view == VIEW_ACCOUNT) {
-        app_fit(&p, end, t(" MCLOT | 账号与 UUID 设置 ", " MCLOT | Account & UUID Setup "), title_w);
+        app_fit(&p, end, t(" VoxelTerm | 账号与 UUID 设置 ", " VoxelTerm | Account & UUID Setup "), title_w);
     } else if (g.view == VIEW_LAUNCH) {
-        app_fit(&p, end, t(" MCLOT | 启动设置 ", " MCLOT | Launch Options "), title_w);
+        app_fit(&p, end, t(" VoxelTerm | 启动设置 ", " VoxelTerm | Launch Options "), title_w);
     } else {
         char tbuf[512];
-        snprintf(tbuf, sizeof(tbuf), " MCLOT %s | Java: %s ", MCLOT_VERSION, g_config.java_path);
+        snprintf(tbuf, sizeof(tbuf), " VoxelTerm %s (unofficial) | Java: %s ",
+                 VOXELTERM_VERSION, g_config.java_path);
         app_fit(&p, end, tbuf, title_w);
     }
     app(&p, end, "\x1b[0m");
@@ -1149,7 +1200,7 @@ static void tui_redraw(void) {
     else app(&p, end, "\x1b[43;30;1m");
 
     if (dl_active) {
-        int barw = W - 70;
+        int barw = W - 82;
         if (barw < 8) barw = 8;
         if (barw > 40) barw = 40;
         int fill = dl_total > 0 ? (int)((long long)dl_done * barw / dl_total) : 0;
@@ -1157,9 +1208,15 @@ static void tui_redraw(void) {
         for (int i = 0; i < barw; i++) bar[i] = (i < fill) ? '#' : '-';
         bar[barw] = '\0';
         int pct = dl_total > 0 ? dl_done * 100 / dl_total : 0;
+
+        double sp = download_speed_bps();
+        char spbuf[64] = "";
+        if (sp > 0.0)
+            snprintf(spbuf, sizeof(spbuf), " %.1f MB/s", sp / 1048576.0);
+
         char line[512];
-        snprintf(line, sizeof(line), " %s [%s] %d/%d %d%% %s ",
-                 t("下载中", "Downloading"), bar, dl_done, dl_total, pct, dl_cur);
+        snprintf(line, sizeof(line), " %s [%s] %d/%d %d%%%s %s ",
+                 t("下载中", "Downloading"), bar, dl_done, dl_total, pct, spbuf, dl_cur);
         app_fit(&p, end, line, W);
     } else if (g_job_active) {
         char line[128];
@@ -1197,8 +1254,8 @@ static void tui_redraw(void) {
                 hint = t(" 日志: j/k 滚动 | G 跟随底部 | Tab 切换面板 | Esc/q 退出",
                          " Log: j/k scroll | G tail | Tab switch pane | Esc/q quit");
             else
-                hint = t(" j/k 选择 | Enter 启动 | i 安装 | m 菜单 | / 搜索 | s 保存 | ? 帮助 | q/Esc 退出",
-                         " j/k move | Enter launch | i install | m menu | / search | s save | ? help | q/Esc quit");
+                hint = t(" j/k 选择 | Enter 启动 | i 安装 | m 菜单 | :login 登录 | / 搜索 | s 保存 | ? 帮助 | q/Esc 退出",
+                         " j/k move | Enter launch | i install | m menu | :login verify | / search | s save | ? help | q/Esc quit");
         } else if (g.view == VIEW_MENU) {
             hint = t(" j/k 选择 | Enter 打开 | 1-7 快速选择 | s 保存配置 | Esc 返回",
                      " j/k select | Enter open | 1-7 quick select | s save | Esc back");
@@ -1376,12 +1433,12 @@ static void draw_main_view(char **p, char *end, int W, int H) {
 
 static const char *MENU_ITEMS_ZH[] = {
     "账号与 UUID 设置", "启动设置 (内存 / 窗口 / 优先级)", "切换语言 (中文 / English)",
-    "浏览版本列表", "重新加载版本清单", "保存配置", "退出 MCLOT"
+    "浏览版本列表", "重新加载版本清单", "保存配置", "退出 VoxelTerm"
 };
 static const char *MENU_ITEMS_EN[] = {
     "Account & UUID Setup", "Launch Settings (Memory / Window / Priority)",
     "Switch Language (中文 / English)", "Version Browser", "Reload Version Manifest",
-    "Save Configuration", "Quit MCLOT"
+    "Save Configuration", "Quit VoxelTerm"
 };
 #define MENU_COUNT 7
 #define ACCT_COUNT 6
@@ -1496,7 +1553,7 @@ static void draw_launch_view(char **p, char *end, int W, int H) {
                 case 2: snprintf(line, sizeof(line), " %s: %s", t("自定义窗口标题", "Custom title"),
                                  g_config.window_title_custom[0] ? g_config.window_title_custom : t("(空)", "(empty)")); break;
                 case 3: snprintf(line, sizeof(line), " %s: %s", t("自定义文本 (Brand)", "Custom text (Brand)"),
-                                 g_config.custom_text[0] ? g_config.custom_text : "MCLOT"); break;
+                                 g_config.custom_text[0] ? g_config.custom_text : "VoxelTerm"); break;
                 case 4: snprintf(line, sizeof(line), " %s: %s", t("启动器可见性", "Launcher visibility"),
                                  g_config.launcher_visibility == 0 ? t("保持并追踪日志", "Keep + tail log") :
                                  g_config.launcher_visibility == 1 ? t("保持不追踪日志", "Keep unchanged") : t("启动后关闭启动器", "Close after launch")); break;
@@ -1534,7 +1591,7 @@ static void draw_launch_view(char **p, char *end, int W, int H) {
 
 int tui_is_active(void) { return g_tui_active; }
 
-void mclot_log(const char *fmt, ...) {
+void vt_log(const char *fmt, ...) {
     char buf[LOG_LINE_LEN];
     va_list ap;
     va_start(ap, fmt);
@@ -1584,11 +1641,16 @@ static void tui_init(void) {
         SetConsoleMode(hIn, inMode);
     }
 #else
-    struct termios tio;
-    tcgetattr(0, &tio);
-    tio.c_lflag &= ~(ICANON | ECHO);
-    tcsetattr(0, TCSANOW, &tio);
-    fcntl(0, F_SETFL, fcntl(0, F_GETFL) | O_NONBLOCK);
+    if (tcgetattr(0, &g_orig_tio) == 0) {
+        g_have_orig_tio = 1;
+        struct termios tio = g_orig_tio;
+        tio.c_lflag &= ~(ICANON | ECHO);
+        tcsetattr(0, TCSANOW, &tio);
+    }
+    g_orig_stdin_flags = fcntl(0, F_GETFL);
+    if (g_orig_stdin_flags >= 0)
+        fcntl(0, F_SETFL, g_orig_stdin_flags | O_NONBLOCK);
+    signal(SIGWINCH, on_sigwinch);
 #endif
     fputs("\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H", stdout);
     fflush(stdout);
@@ -1607,6 +1669,11 @@ static void tui_deinit(void) {
     g_tui_active = 0;
     fputs("\x1b[0m\x1b[?25h\x1b[?1049l", stdout);
     fflush(stdout);
+#ifndef _WIN32
+    if (g_orig_stdin_flags >= 0) fcntl(0, F_SETFL, g_orig_stdin_flags);
+    if (g_have_orig_tio) tcsetattr(0, TCSANOW, &g_orig_tio);
+    signal(SIGWINCH, SIG_DFL);
+#endif
 }
 
 static void menu_action(void) {
@@ -1646,35 +1713,28 @@ static void account_action(void) {
         g_config.use_custom_uuid = !g_config.use_custom_uuid;
         config_sync_uuid();
         do_save_config();
-        mclot_log("[OK ] %s = %s", t("UUID 模式", "UUID mode"),
-                  g_config.use_custom_uuid ? t("自定义", "Custom") : t("自动 (离线 MD5)", "Auto (Offline MD5)"));
+        vt_log("[OK ] %s = %s", t("UUID 模式", "UUID mode"),
+               g_config.use_custom_uuid ? t("自定义", "Custom") : t("自动 (离线 MD5)", "Auto (Offline MD5)"));
         break;
     case 2:
         if (!g_config.use_custom_uuid)
-            mclot_log("[WARN] %s", t("当前为自动模式，请先切换到自定义模式再编辑 UUID",
-                                     "currently Auto mode; switch UUID Mode to Custom to edit"));
+            vt_log("[WARN] %s", t("当前为自动模式，请先切换到自定义模式再编辑 UUID",
+                                  "currently Auto mode; switch UUID Mode to Custom to edit"));
         else
             start_edit(1, g_config.uuid, "UUID: ");
         break;
-        case 3: {
-        char name[64] = {0};
-        char uuid[64] = {0};
-        char token[4096] = {0};
-        mclot_log("[info] %s", t("开始 Microsoft 正版登录...", "Starting Microsoft login..."));
-        if (auth_login_xbox(name, sizeof(name), uuid, sizeof(uuid),
-                            token, sizeof(token)) == 0) {
-            mclot_log("[OK ] %s: %s", t("正版登录成功", "Microsoft login success"), name);
-        } else {
-            mclot_log("[ERR] %s", t("正版登录失败", "Microsoft login failed"));
-        }
+    case 3:
+        g_config.use_custom_uuid = false;
+        config_sync_uuid();
+        do_save_config();
+        vt_log("[OK ] %s %s", t("已为", "regenerated offline UUID for"), g_config.username);
         break;
-    }
     case 4:
         do_save_config();
         break;
     case 5:
         g.view = VIEW_MENU;
-        mclot_log("[OK ] %s", t("已返回菜单", "Back to menu"));
+        vt_log("[OK ] %s", t("已返回菜单", "Back to menu"));
         break;
     }
 }
@@ -1685,21 +1745,21 @@ static void launch_action_dir(int dir) {
     case 0:
         g_config.instance_isolation = !g_config.instance_isolation;
         do_save_config();
-        mclot_log("[OK ] %s: %s", t("实例隔离", "Instance isolation"),
-                  g_config.instance_isolation ? t("按版本隔离", "Isolate per version") : t("共享目录", "Shared"));
+        vt_log("[OK ] %s: %s", t("实例隔离", "Instance isolation"),
+               g_config.instance_isolation ? t("按版本隔离", "Isolate per version") : t("共享目录", "Shared"));
         break;
     case 1: {
         int m = g_config.window_title_mode;
         m = (m + (dir > 0 ? 1 : 2)) % 3;
         g_config.window_title_mode = m;
         do_save_config();
-        mclot_log("[OK ] %s: %s", t("窗口标题", "Window title"),
-                  m == 0 ? t("默认", "Default") : m == 1 ? t("自定义", "Custom") : t("无标题", "None"));
+        vt_log("[OK ] %s: %s", t("窗口标题", "Window title"),
+               m == 0 ? t("默认", "Default") : m == 1 ? t("自定义", "Custom") : t("无标题", "None"));
         break;
     }
     case 2:
         if (g_config.window_title_mode != 1)
-            mclot_log("[WARN] %s", t("请先将窗口标题模式切换到“自定义”", "switch Window title to Custom first"));
+            vt_log("[WARN] %s", t("请先将窗口标题模式切换到“自定义”", "switch Window title to Custom first"));
         else
             start_edit(5, g_config.window_title_custom, t("自定义窗口标题: ", "Window title: "));
         break;
@@ -1709,27 +1769,27 @@ static void launch_action_dir(int dir) {
     case 4:
         g_config.launcher_visibility = (g_config.launcher_visibility + (dir > 0 ? 1 : 2)) % 3;
         do_save_config();
-        mclot_log("[OK ] %s: %s", t("启动器可见性", "Launcher visibility"),
-                  g_config.launcher_visibility == 0 ? t("保持并追踪日志", "Keep + tail") :
-                  g_config.launcher_visibility == 1 ? t("保持不追踪", "Keep") : t("启动后关闭", "Close after launch"));
+        vt_log("[OK ] %s: %s", t("启动器可见性", "Launcher visibility"),
+               g_config.launcher_visibility == 0 ? t("保持并追踪日志", "Keep + tail") :
+               g_config.launcher_visibility == 1 ? t("保持不追踪", "Keep") : t("启动后关闭", "Close after launch"));
         break;
     case 5:
         g_config.process_priority = (g_config.process_priority + (dir > 0 ? 1 : 4)) % 5;
         do_save_config();
-        mclot_log("[OK ] %s: %d", t("进程优先级", "Process priority"), g_config.process_priority);
+        vt_log("[OK ] %s: %d", t("进程优先级", "Process priority"), g_config.process_priority);
         break;
     case 6:
         g_config.window_size_mode = (g_config.window_size_mode + (dir > 0 ? 1 : 4)) % 5;
         do_save_config();
-        mclot_log("[OK ] %s: %s", t("窗口大小", "Window size"),
-                  g_config.window_size_mode == 0 ? t("默认", "Default") :
-                  g_config.window_size_mode == 1 ? "1280x720" :
-                  g_config.window_size_mode == 2 ? "1920x1080" :
-                  g_config.window_size_mode == 3 ? t("自定义", "Custom") : t("全屏", "Fullscreen"));
+        vt_log("[OK ] %s: %s", t("窗口大小", "Window size"),
+               g_config.window_size_mode == 0 ? t("默认", "Default") :
+               g_config.window_size_mode == 1 ? "1280x720" :
+               g_config.window_size_mode == 2 ? "1920x1080" :
+               g_config.window_size_mode == 3 ? t("自定义", "Custom") : t("全屏", "Fullscreen"));
         break;
     case 7:
         if (g_config.window_size_mode != 3)
-            mclot_log("[WARN] %s", t("请先将窗口大小模式切换到“自定义”", "switch Window size to Custom first"));
+            vt_log("[WARN] %s", t("请先将窗口大小模式切换到“自定义”", "switch Window size to Custom first"));
         else {
             snprintf(num, sizeof(num), "%d", g_config.window_width);
             start_edit(7, num, t("窗口宽度: ", "Window width: "));
@@ -1737,7 +1797,7 @@ static void launch_action_dir(int dir) {
         break;
     case 8:
         if (g_config.window_size_mode != 3)
-            mclot_log("[WARN] %s", t("请先将窗口大小模式切换到“自定义”", "switch Window size to Custom first"));
+            vt_log("[WARN] %s", t("请先将窗口大小模式切换到“自定义”", "switch Window size to Custom first"));
         else {
             snprintf(num, sizeof(num), "%d", g_config.window_height);
             start_edit(8, num, t("窗口高度: ", "Window height: "));
@@ -1754,23 +1814,23 @@ static void launch_action_dir(int dir) {
     case 11:
         g_config.login_method = (g_config.login_method + (dir > 0 ? 1 : 2)) % 3;
         do_save_config();
-        mclot_log("[OK ] %s: %s", t("微软登录方式", "Microsoft login method"),
-                  g_config.login_method == 0 ? t("离线模式", "Offline") :
-                  g_config.login_method == 1 ? "Device Code Flow" : t("浏览器", "Browser"));
+        vt_log("[OK ] %s: %s", t("微软登录方式", "Microsoft login method"),
+               g_config.login_method == 0 ? t("离线模式", "Offline") :
+               g_config.login_method == 1 ? "Device Code Flow" : t("浏览器", "Browser"));
         break;
     case 12:
         g_config.ip_protocol = (g_config.ip_protocol + (dir > 0 ? 1 : 2)) % 3;
         do_save_config();
-        mclot_log("[OK ] %s: %s", t("IP 协议首选项", "IP protocol preference"),
-                  g_config.ip_protocol == 0 ? t("Java 默认", "Java default") :
-                  g_config.ip_protocol == 1 ? t("优先 IPv4", "Prefer IPv4") : t("优先 IPv6", "Prefer IPv6"));
+        vt_log("[OK ] %s: %s", t("IP 协议首选项", "IP protocol preference"),
+               g_config.ip_protocol == 0 ? t("Java 默认", "Java default") :
+               g_config.ip_protocol == 1 ? t("优先 IPv4", "Prefer IPv4") : t("优先 IPv6", "Prefer IPv6"));
         break;
     case 13:
         do_save_config();
         break;
     case 14:
         g.view = VIEW_MENU;
-        mclot_log("[OK ] %s", t("已返回菜单", "Back to menu"));
+        vt_log("[OK ] %s", t("已返回菜单", "Back to menu"));
         break;
     }
 }
@@ -1781,11 +1841,11 @@ static void handle_normal(int ch) {
         else if (ch == 'k' || ch == KEY_UP) g.menu_sel = (g.menu_sel + MENU_COUNT - 1) % MENU_COUNT;
         else if (ch == 'h' || ch == KEY_LEFT || ch == 27 || ch == 'b') {
             g.view = VIEW_VERSIONS;
-            mclot_log("[OK ] %s", t("已返回版本列表", "Back to versions"));
+            vt_log("[OK ] %s", t("已返回版本列表", "Back to versions"));
         }
         else if (ch == 'q') {
             g.view = VIEW_VERSIONS;
-            mclot_log("[OK ] %s", t("已返回版本列表", "Back to versions"));
+            vt_log("[OK ] %s", t("已返回版本列表", "Back to versions"));
         }
         else if (ch == '\r' || ch == '\n' || ch == 'l' || ch == KEY_RIGHT) menu_action();
         else if (ch == 's') do_save_config();
@@ -1800,7 +1860,7 @@ static void handle_normal(int ch) {
         else if (ch == 'k' || ch == KEY_UP) g.acct_sel = (g.acct_sel + ACCT_COUNT - 1) % ACCT_COUNT;
         else if (ch == 'h' || ch == KEY_LEFT || ch == 27 || ch == 'b' || ch == 'q') {
             g.view = VIEW_MENU;
-            mclot_log("[OK ] %s", t("已返回菜单", "Back to menu"));
+            vt_log("[OK ] %s", t("已返回菜单", "Back to menu"));
         }
         else if (ch == '\r' || ch == '\n' || ch == ' ' || ch == 'l' || ch == KEY_RIGHT) account_action();
         else if (ch == 's') do_save_config();
@@ -1815,7 +1875,7 @@ static void handle_normal(int ch) {
         }
         else if (ch == 27 || ch == 'b' || ch == 'q') {
             g.view = VIEW_MENU;
-            mclot_log("[OK ] %s", t("已返回菜单", "Back to menu"));
+            vt_log("[OK ] %s", t("已返回菜单", "Back to menu"));
         }
         else if (ch == '\r' || ch == '\n' || ch == ' ' || ch == 'l' || ch == KEY_RIGHT) launch_action_dir(1);
         else if (ch == 's') do_save_config();
@@ -1836,7 +1896,7 @@ static void handle_normal(int ch) {
         }
         if (ch == 'G' || ch == KEY_END) {
             g.log_scroll = 0;
-            mclot_log("[OK ] %s", t("日志已恢复跟随底部", "Log tail resumed"));
+            vt_log("[OK ] %s", t("日志已恢复跟随底部", "Log tail resumed"));
             return;
         }
         if (ch == 'g' && g.pending_g) {
@@ -1854,7 +1914,7 @@ static void handle_normal(int ch) {
         if (g.search[0]) {
             g.search[0] = '\0';
             rebuild_filter();
-            mclot_log("[OK ] %s", t("已清除搜索", "Search cleared"));
+            vt_log("[OK ] %s", t("已清除搜索", "Search cleared"));
         } else if (g.pending_g || g.pending_y) {
             g.pending_g = 0;
             g.pending_y = 0;
@@ -1868,7 +1928,7 @@ static void handle_normal(int ch) {
     case 'm':
         g.view = VIEW_MENU;
         g.menu_sel = 0;
-        mclot_log("[OK ] %s", t("已打开控制中心菜单", "Opened Control Center"));
+        vt_log("[OK ] %s", t("已打开控制中心菜单", "Opened Control Center"));
         break;
     case 'h': case KEY_LEFT:
         if (g.active_pane != 2) set_category((g.category + CAT_COUNT - 1) % CAT_COUNT);
@@ -1902,7 +1962,7 @@ static void handle_normal(int ch) {
         if (g.pending_y) {
             if (g.vis_count > 0) {
                 snprintf(g.reg, sizeof(g.reg), "%s", g.entries[g.vis[g.selected]].id);
-                mclot_log("[OK ] %s: %s", t("已复制", "yanked"), g.reg);
+                vt_log("[OK ] %s: %s", t("已复制", "yanked"), g.reg);
             }
             g.pending_y = 0;
         } else g.pending_y = 1;
@@ -1913,7 +1973,7 @@ static void handle_normal(int ch) {
             snprintf(g.cmdline, sizeof(g.cmdline), "launch %s", g.reg);
             g.cmdlen = (int)strlen(g.cmdline);
             g.cmd_cursor = g.cmdlen;
-        } else mclot_log("[ERR] %s", t("寄存器为空", "register is empty"));
+        } else vt_log("[ERR] %s", t("寄存器为空", "register is empty"));
         break;
     case ':':
         g.mode = MODE_COMMAND;
@@ -1946,9 +2006,9 @@ static void handle_normal(int ch) {
         break;
     case '\t':
         g.active_pane = (g.active_pane + 1) % 3;
-        mclot_log("[OK ] %s: %s", t("当前面板", "Pane"),
-                  g.active_pane == 0 ? t("版本列表", "Versions") :
-                  g.active_pane == 1 ? t("详情", "Detail") : t("日志", "Log"));
+        vt_log("[OK ] %s: %s", t("当前面板", "Pane"),
+               g.active_pane == 0 ? t("版本列表", "Versions") :
+               g.active_pane == 1 ? t("详情", "Detail") : t("日志", "Log"));
         break;
     default: break;
     }
@@ -1958,11 +2018,11 @@ static void handle_cmdline(int ch) {
     if (ch == 27 || ch == 3) {
         if (g.edit_field >= 0) {
             g.edit_field = -1;
-            mclot_log("[OK ] %s", t("已取消编辑", "Edit cancelled"));
+            vt_log("[OK ] %s", t("已取消编辑", "Edit cancelled"));
         } else {
-            mclot_log("[OK ] %s", g.mode == MODE_SEARCH ?
-                      t("已取消搜索", "Search cancelled") :
-                      t("已取消命令", "Command cancelled"));
+            vt_log("[OK ] %s", g.mode == MODE_SEARCH ?
+                   t("已取消搜索", "Search cancelled") :
+                   t("已取消命令", "Command cancelled"));
         }
         cmdline_reset();
         g.mode = MODE_NORMAL;
@@ -1984,8 +2044,8 @@ static void handle_cmdline(int ch) {
             rebuild_filter();
             g.mode = MODE_NORMAL;
             cmdline_reset();
-            mclot_log("[OK ] %s: %s (%d)", t("搜索已应用", "Search applied"),
-                      g.search[0] ? g.search : t("(空)", "(empty)"), g.vis_count);
+            vt_log("[OK ] %s: %s (%d)", t("搜索已应用", "Search applied"),
+                   g.search[0] ? g.search : t("(空)", "(empty)"), g.vis_count);
         }
         return;
     }
@@ -2034,25 +2094,43 @@ int tui_run(void) {
     memset(&g, 0, sizeof(g));
     tui_init();
 
-    mclot_log("[OK ] MCLOT %s TUI %s", MCLOT_VERSION, t("已启动", "started"));
-    mclot_log("[info] %s: %s", t("游戏目录", "game_dir"), g_config.game_dir);
-    mclot_log("[info] %s: %s", t("Java", "Java"), g_config.java_path);
-    mclot_log("[info] %s: %s | %s: %d..%d MB",
-              t("用户", "user"), g_config.username,
-              t("内存", "mem"), g_config.min_memory_mb, g_config.max_memory_mb);
-    mclot_log("[info] %s", t("按 m 打开控制中心菜单，按 ? 查看帮助",
-                             "Press m for Control Center, ? for help"));
+    if (g_config.owner_verified) {
+        if (auth_verify_token() == 0) {
+            vt_log("[OK ] %s", t("正版验证有效", "Microsoft ownership verified"));
+        } else {
+            g_config.owner_verified = false;
+            config_save();
+            vt_log("[WARN] %s",
+                   t("正版令牌已失效，请 :login 重新登录",
+                     "Microsoft token expired; run :login again"));
+        }
+    }
+
+    vt_log("[OK ] VoxelTerm %s TUI %s", VOXELTERM_VERSION, t("已启动", "started"));
+    vt_log("[info] %s",
+           t("VoxelTerm 是独立第三方项目，与 Mojang Studios、Microsoft 及 Minecraft 官方无任何关联或认可关系。",
+             "VoxelTerm is an independent third-party project. Not affiliated with, endorsed by, or approved by Mojang Studios or Microsoft."));
+    vt_log("[info] %s: %s", t("游戏目录", "game_dir"), g_config.game_dir);
+    vt_log("[info] %s: %s", t("Java", "Java"), g_config.java_path);
+    vt_log("[info] %s: %s | %s: %d..%d MB",
+           t("用户", "user"), g_config.username,
+           t("内存", "mem"), g_config.min_memory_mb, g_config.max_memory_mb);
+    vt_log("[info] %s", t("必须先 :login 完成正版验证后才能启动游戏",
+                          "You must run :login for Microsoft ownership verification before launching"));
 
     if (manifest_fetch(&g.entries, &g.entry_count) == 0) {
         recompute_counts();
         rebuild_filter();
-        mclot_log("[OK ] %s %d %s", t("已加载", "Loaded"), g.entry_count, t("个版本", "versions"));
+        vt_log("[OK ] %s %d %s", t("已加载", "Loaded"), g.entry_count, t("个版本", "versions"));
     } else {
-        mclot_log("[ERR] %s", t("获取版本清单失败（按 r 重试）", "manifest fetch failed (press r to retry)"));
+        vt_log("[ERR] %s", t("获取版本清单失败（按 r 重试）", "manifest fetch failed (press r to retry)"));
     }
 
     int dirty = 1;
     while (!g.quit) {
+#ifndef _WIN32
+        if (g_winch_flag) { g_winch_flag = 0; dirty = 1; }
+#endif
         download_log_poll();
         poll_job();
         if (tui_poll_game_log()) dirty = 1;
