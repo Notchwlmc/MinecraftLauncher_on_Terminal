@@ -1,90 +1,128 @@
-# MCLOT
+# VoxelTerm
 
-Minecraft Launcher on Terminal
+一个用 C 编写的轻量级终端 Minecraft 启动器（TUI / CLI），支持 Linux 与 Windows（MSYS2 UCRT64）。
 
-一个使用 C 语言编写、运行在终端中的 Minecraft Java Edition 启动器。
+> **声明**：VoxelTerm 是独立第三方项目，与 Mojang Studios、Microsoft 及 Minecraft 官方无任何关联、认可或背书关系。
 
-- BMCLAPI 等多镜像源自动回退
-- SHA1 完整性校验
-- 离线账号 / 自定义 UUID / Microsoft 正版设备码登录
-- 中文 / English 双语界面
-- 配置持久化到 `~/.mclot.conf`
+## 特性
 
-本启动器不分发 Minecraft 游戏本体或原版资源文件。
+- 终端 TUI 界面，支持中文 / English
+- Microsoft 正版登录（Device Code Flow → Xbox Live → XSTS → Minecraft Services）
+- 离线模式、自定义 UUID、离线 MD5 UUID
+- 版本清单获取、版本 JSON 解析、多线程并行下载
+- SHA1 校验、镜像回退（BMCLAPI / BSMirror / Mojang 官方）
+- 自动探测 Java 版本（`release` 文件、`java -version`、Windows 注册表、常见安装目录）
+- 自动解压 natives、构建 classpath、实时追踪 `logs/latest.log`
+- 可配置内存、窗口大小、窗口标题、进程优先级、实例隔离、IP 协议等
 
-资源与游戏本体均从 Mojang 官方或镜像站按用户请求下载。
+## 构建
 
-请使用自己拥有的 Microsoft / Minecraft 账号登录正版。
+依赖：`gcc`、`make`、`pkg-config`、`libcurl`、`cJSON`。
 
-公开分发前请遵守 Mojang EULA 与所在地区相关法规。
-
-不使用 Mojang / Minecraft 官方标志暗示官方出品。
-
-## 目录结构（示例）
+### Arch Linux
 
 ```bash
-.minecraft/
-├── versions/
-│   └── 1.20.1/
-│       └── 1.20.1.jar
-├── libraries/
-├── assets/
-│   ├── indexes/
-│   └── objects/
-├── natives/
-│   └── 1.20.1/
-└── logs/
-    ├── latest.log
-    └── mclot-jvm.log
+sudo pacman -S --needed base-devel curl cjson pkgconf
+make
 ```
 
-## login
+### Windows（MSYS2 UCRT64 终端）
+
 ```bash
+pacman -S --needed mingw-w64-ucrt-x86_64-gcc \
+                  mingw-w64-ucrt-x86_64-curl \
+                  mingw-w64-ucrt-x86_64-cjson \
+                  mingw-w64-ucrt-x86_64-pkgconf
+make
+# 可选：静态单文件 exe
+make STATIC=1
+```
+
+## 使用
+
+```bash
+./voxelterm                 # 启动 TUI
+./voxelterm --login         # 微软正版登录
+./voxelterm --version       # 版本与声明
+./voxelterm <版本ID> [用户名] [Java路径]   # CLI 直接下载并启动
+```
+
+### 正版登录配置
+
+`auth.c` 中的 `AZURE_CLIENT_ID` 默认为占位符：
+
+```c
+#define AZURE_CLIENT_ID "YOUR_AZURE_CLIENT_ID"
+```
+
+使用正版登录前，请替换为你自己在 Azure 注册的公共客户端应用 ID。
+
+## TUI 快捷键
+
+| 按键 | 功能 |
+|---|---|
+| `j` / `k` | 上下移动 |
+| `gg` / `G` | 顶部 / 底部 |
+| `1`–`6` | 切换版本分类（最近 / 正式 / 快照 / 愚人节 / 远古 / 全部） |
+| `Enter` | 下载并启动 |
+| `i` | 仅下载安装 |
+| `/` | 搜索版本 |
+| `n` | 下一个匹配 |
+| `:` | 命令模式 |
+| `m` | 控制中心菜单 |
+| `s` | 保存配置 |
+| `r` | 重载版本清单 |
+| `?` | 帮助 |
+| `Tab` | 切换面板（版本 / 详情 / 日志） |
+| `q` / `Esc` | 退出 |
+
+### 常用命令
+
+```text
 :login
-
-```
-或
-```bash
-./mclot --login
-
-```
-
-## command
-```bash
-:launch 1.20.1
-:install 1.20.1
-:cat recent
-:cat release
-:cat snapshot
-:cat april
-:cat legacy
-:cat all
-:username Steve
-:uuid auto
-:uuid xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
-:set max_memory=4096
-:set min_memory=1024
-:set java=C:/Program Files/Zulu/zulu-17/bin/java.exe
-:set game_dir=D:/MC/.minecraft
-:login
-:reload
-:clear
 :menu
 :account
 :launchopts
-:language zh
-:language en
+:language zh|en
+:username <name>
+:uuid <auto|hex>
+:cat recent|release|snapshot|april|legacy|all
+:set max_memory=4096
+:set min_memory=512
+:set java=/path/to/java
+:reload
+:clear
 :w
 :q
 ```
 
-## 依赖
+## 配置文件
 
-```bash
-pacman -S --needed \
-  mingw-w64-ucrt-x86_64-gcc \
-  mingw-w64-ucrt-x86_64-curl \
-  mingw-w64-ucrt-x86_64-cjson \
-  mingw-w64-ucrt-x86_64-pkgconf \
-  make
+配置保存在：
+
+```text
+~/.voxelterm.conf
 ```
+
+## 目录结构
+
+```text
+src/
+  main.c            入口与 CLI
+  tui.c             终端界面与交互
+  auth.c            Microsoft / Xbox / Minecraft 登录
+  config.c          配置读写
+  detect.c          Java 与游戏目录探测
+  download.c        多线程下载与 natives 解压
+  http.c            libcurl 封装与镜像回退
+  launch.c          启动参数构建与进程启动
+  manifest.c        版本清单
+  version_detail.c  版本 JSON 解析
+  md5.c / sha1.c    哈希与离线 UUID
+  platform_posix.c  POSIX 进程启动
+  platform_win32.c  Win32 进程启动与窗口选项
+```
+
+## 许可
+
+本项目仅供学习与个人使用。使用 Minecraft 及相关服务须遵守 Mojang / Microsoft 的最终用户许可协议。
